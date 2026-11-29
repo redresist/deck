@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deck — fleet</title>
+<style>
+:root{
+  --bg:#0d0f13; --card:#161a21; --card2:#1b2029; --line:#262c38; --line2:#303848;
+  --text:#e6eaf2; --dim:#8a93a6; --dim2:#5c6577;
+  --accent:#4f8cff; --accent2:#7aa7ff;
+  --on:#22c55e; --off:#414958; --warn:#eab308; --danger:#ef4444;
+  --radius:10px; --fs:13px;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:var(--fs)/1.45 system-ui,'Segoe UI',sans-serif;padding:14px 16px 30px}
+body.compact{--fs:12px}
+body.compact .card{padding:10px 12px}
+body.compact .row{padding:5px 0}
+a{color:var(--accent2);text-decoration:none}
+a:hover{text-decoration:underline}
+h1{font-size:17px;margin:0;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.hsub{color:var(--dim);font-size:11.5px;margin:2px 0 10px;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+.hbtns{margin-left:auto;display:flex;gap:6px;align-items:center}
+button{border:1px solid var(--line2);background:var(--card2);color:var(--text);border-radius:7px;
+  padding:5px 12px;font:inherit;font-size:12px;font-weight:600;cursor:pointer}
+button:hover{border-color:var(--accent)}
+button:disabled{opacity:.5;cursor:wait}
+button.on{background:var(--on);border-color:var(--on);color:#06220f}
+button.off{background:var(--off);border-color:var(--off);color:#cfd6e4}
+button.busy{opacity:.6;cursor:wait}
+button.mini{padding:2px 8px;font-size:11px;font-weight:500}
+button.warn{background:var(--warn);border-color:var(--warn);color:#221a00}
+.tabs{display:flex;gap:6px;margin:0 0 12px}
+.tabs button{padding:4px 14px;border-radius:16px;font-weight:600}
+.tabs button.active{background:var(--accent);border-color:var(--accent);color:#fff}
+.strip{display:flex;gap:14px;flex-wrap:wrap;background:var(--card);border:1px solid var(--line);
+  border-radius:var(--radius);padding:8px 14px;margin-bottom:14px;font-size:12px}
+.strip .it{display:flex;align-items:center;gap:6px;color:var(--dim)}
+.strip .it b{color:var(--text);font-weight:600}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex:none}
+.dot.on{background:var(--on);box-shadow:0 0 6px var(--on)}
+.dot.off{background:var(--off)}
+.dot.warn{background:var(--warn);box-shadow:0 0 6px var(--warn)}
+.dot.busy{background:var(--accent);box-shadow:0 0 6px var(--accent);animation:pulse 1.2s infinite}
+@keyframes pulse{50%{opacity:.4}}
+.grid{display:grid;gap:12px;grid-template-columns:repeat(auto-fill,minmax(330px,1fr))}
+.grid.onemode{grid-template-columns:1fr}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;min-width:0}
+.card.stale{opacity:.55;border-style:dashed}
+.card.hidden{display:none}
+.card .chead{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.card .chead h2{font-size:11px;margin:0;color:var(--dim);text-transform:uppercase;letter-spacing:.07em;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.hosttag{font-size:9.5px;font-weight:700;padding:1px 7px;border-radius:8px;letter-spacing:.04em;flex:none}
+.hosttag.redsv{background:rgba(79,140,255,.15);color:#8fb5ff;border:1px solid rgba(79,140,255,.35)}
+.hosttag.redrevival{background:rgba(34,197,94,.12);color:#6ee7a0;border:1px solid rgba(34,197,94,.3)}
+.row{display:flex;align-items:center;gap:8px;padding:6px 0;border-top:1px solid var(--line)}
+.row:first-of-type{border-top:none}
+.row .info{flex:1;min-width:0}
+.row .name{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row .meta{color:var(--dim);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row button{min-width:56px;flex:none}
+.kv{display:flex;justify-content:space-between;gap:10px;padding:3px 0;border-top:1px solid var(--line);font-size:12px}
+.kv:first-of-type{border-top:none}
+.kv .k{color:var(--dim)}
+.kv .v{text-align:right;font-variant-numeric:tabular-nums;word-break:break-all}
+.bar{height:5px;border-radius:3px;background:var(--off);overflow:hidden;margin-top:3px}
+.bar i{display:block;height:100%;background:var(--on)}
+.bar i.w{background:var(--warn)} .bar i.d{background:var(--danger)}
+.err{color:var(--danger);font-size:11px;margin-top:6px;white-space:pre-wrap;word-break:break-all}
+.tabsel{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:6px}
+.tabsel button{padding:2px 9px;font-size:11px;border-radius:12px;font-weight:500}
+.tabsel button.active{background:var(--accent);border-color:var(--accent);color:#fff}
+.logbox{margin-top:8px;background:#0a0c10;border:1px solid var(--line);border-radius:8px;padding:7px 9px;
+  height:230px;overflow-y:auto;font:11px/1.45 ui-monospace,Consolas,monospace;
+  white-space:pre-wrap;word-break:break-all;color:#9fd6a0;display:none}
+.logbox.show{display:block}
+.loghdr{display:flex;justify-content:space-between;align-items:center;margin-top:8px;cursor:pointer;color:var(--dim);font-size:11px;text-transform:uppercase;letter-spacing:.06em}
+.loghdr:hover{color:var(--text)}
+.settings{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;align-items:flex-start;justify-content:center;z-index:50;padding:40px 16px}
+.settings.show{display:flex}
+.spanel{background:var(--card);border:1px solid var(--line2);border-radius:12px;padding:18px 20px;width:520px;max-width:100%;max-height:80vh;overflow-y:auto}
+.spanel h2{margin:0 0 4px;font-size:14px}
+.spanel .ssec{margin-top:14px;border-top:1px solid var(--line);padding-top:12px}
+.spanel .ssec h3{margin:0 0 8px;font-size:11px;color:var(--dim);text-transform:uppercase;letter-spacing:.07em}
+.srow{display:flex;align-items:center;gap:10px;padding:4px 0;font-size:12.5px}
+.srow label{flex:1}
+.srow input[type=color]{width:44px;height:26px;border:none;background:none;cursor:pointer}
+.srow input[type=range]{width:140px}
+.srow select,input[type=number]{background:var(--bg);color:var(--text);border:1px solid var(--line2);border-radius:6px;padding:3px 8px;font:inherit;font-size:12px}
+.cardlist{max-height:260px;overflow-y:auto}
+.cardlist .crow{display:flex;align-items:center;gap:8px;padding:3px 0;font-size:12.5px}
+.cardlist .crow span{flex:1;color:var(--text)}
+.toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:#1d2430;border:1px solid var(--line2);
+  padding:9px 18px;border-radius:8px;font-size:12.5px;opacity:0;transition:opacity .25s;z-index:60;max-width:80%}
+.toast.show{opacity:1}
+.fwarn{color:var(--warn);font-size:11px}
+.reflist{font-size:12px;line-height:1.7;user-select:all}
+.reflist code{background:rgba(255,255,255,.07);padding:1px 5px;border-radius:4px;font-size:10.5px}
+</style>
+</head>
+<body>
+<h1>☰ Deck <span style="color:var(--dim);font-size:12px;font-weight:400">unified fleet control</span>
+  <span class="hbtns">
+    <button class="mini" id="btn-refresh" onclick="manualRefresh()" title="refresh now">🔄</button>
+    <button class="mini" onclick="openSettings()" title="customize">⚙ customize</button>
+  </span>
+</h1>
+<div class="hsub"><span id="stamp">loading…</span><span id="origin-note"></span></div>
+<div class="tabs" id="host-tabs">
+  <button data-tab="all" class="active" onclick="setTab('all',this)">All</button>
+  <button data-tab="redsv" onclick="setTab('redsv',this)">redsv</button>
+  <button data-tab="redrevival" onclick="setTab('redrevival',this)">redrevival</button>
+</div>
+<div class="strip" id="strip"></div>
+<div class="grid" id="grid"></div>
+
+<div class="settings" id="settings" onclick="if(event.target===this)closeSettings()">
+  <div class="spanel">
+    <h2>⚙ Customize</h2>
+    <div style="color:var(--dim);font-size:11.5px">Saved in this browser (localStorage). Per-device.</div>
+    <div class="ssec">
+      <h3>Theme</h3>
+      <div class="srow"><label>Accent color</label><input type="color" id="s-accent" onchange="setAccent(this.value)"></div>
+      <div class="srow"><label>Compact density</label><input type="checkbox" id="s-compact" onchange="setCompact(this.checked)"></div>
+      <div class="srow"><label>Single column</label><input type="checkbox" id="s-onecol" onchange="setOnecol(this.checked)"></div>
+    </div>
+    <div class="ssec">
+      <h3>Polling</h3>
+      <div class="srow"><label>Auto-refresh interval</label>
+        <select id="s-poll" onchange="setPoll(+this.value)">
+          <option value="15">15s</option><option value="30">30s</option>
+          <option value="60" selected>60s</option><option value="120">2min</option>
+          <option value="0">off (manual)</option>
+        </select></div>
+    </div>
+    <div class="ssec">
+      <h3>Cards — visibility &amp; order</h3>
+      <div class="cardlist" id="s-cards"></div>
+      <div class="srow" style="margin-top:8px"><button class="mini" onclick="resetSettings()">↺ reset to defaults</button></div>
+    </div>
+    <div class="ssec" style="text-align:right"><button onclick="closeSettings()">done</button></div>
+  </div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+"use strict";
+/* ── origins & failover ─────────────────────────────────────────────── */
+const ORIGINS = [
+  "http://redsv.tailb6b666.ts.net:8768",
+  "http://redrevival.tailb6b666.ts.net:8778",
+];
+function currentOrigin(){ return location.origin; }
+function otherOrigins(){
+  const cur = currentOrigin();
+  const list = ORIGINS.filter(o => o !== cur);
+  // also try serve-mapped variants of other origins
+  const extra = [];
+  for (const o of list){
+    if (o.includes("redsv")) extra.push("https://redsv.tailb6b666.ts.net/deck");
+    if (o.includes("redrevival")) extra.push("https://redrevival.tailb6b666.ts.net/deck");
+  }
+  return [...list, ...extra];
+}
+const TOKEN = "deck-fleet-2026";
+
+/* ── customization state ────────────────────────────────────────────── */
+const DEF_CFG = {accent:"#4f8cff", compact:false, onecol:false, poll:60,
+                 cards:{}, order:[], tab:"all"};
+let CFG = loadCfg();
+function loadCfg(){
+  try { return {...DEF_CFG, ...JSON.parse(localStorage.getItem("deck-cfg")||"{}")}; }
+  catch(e){ return {...DEF_CFG}; }
+}
+function saveCfg(){ localStorage.setItem("deck-cfg", JSON.stringify(CFG)); }
+function setAccent(c){ CFG.accent=c; saveCfg(); applyCfg(); }
+function setCompact(v){ CFG.compact=v; saveCfg(); applyCfg(); }
+function setOnecol(v){ CFG.onecol=v; saveCfg(); applyCfg(); }
+function setPoll(v){ CFG.poll=v; saveCfg(); applyCfg(); }
+function setTab(t, btn){
+  CFG.tab=t; saveCfg();
+  document.querySelectorAll("#host-tabs button").forEach(b=>b.classList.toggle("active", b===btn));
+  render();
+}
+function applyCfg(){
+  document.documentElement.style.setProperty("--accent", CFG.accent);
+  document.body.classList.toggle("compact", CFG.compact);
+  document.querySelector(".grid").classList.toggle("onemode", CFG.onecol);
+  document.getElementById("s-accent").value = CFG.accent;
+  document.getElementById("s-compact").checked = CFG.compact;
+  document.getElementById("s-onecol").checked = CFG.onecol;
+  document.getElementById("s-poll").value = String(CFG.poll);
+  clearInterval(pollTimer);
+  if (CFG.poll > 0) pollTimer = setInterval(load, CFG.poll*1000);
+}
+
+/* ── toast ──────────────────────────────────────────────────────────── */
+function toast(msg){
+  const t=document.getElementById("toast");
+  t.textContent=msg; t.classList.add("show");
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"), 3500);
+}
+
+/* ── data fetch (with failover) ─────────────────────────────────────── */
+let LAST=null, pollTimer=null, failoverIdx=-1;
+async function apiGet(path, timeoutMs=15000){
+  const tryList = [currentOrigin(), ...otherOrigins()];
+  for (let i=0;i<tryList.length;i++){
+    const base = tryList[i];
+    const ctl = new AbortController();
+    const to = setTimeout(()=>ctl.abort(), timeoutMs);
+    try{
+      const r = await fetch(base+path, {cache:"no-store", signal:ctl.signal});
+      clearTimeout(to);
+      if (!r.ok) throw new Error("http "+r.status);
+      const d = await r.json();
+      if (i>0 && base!==currentOrigin()){
+        failoverIdx=i;
+        document.getElementById("origin-note").innerHTML =
+          `<span class="fwarn">⚠ this origin down — served via ${base}</span>`;
+      } else {
+        document.getElementById("origin-note").textContent="";
+      }
+      return d;
+    }catch(e){ clearTimeout(to); }
+  }
+  throw new Error("all origins unreachable");
+}
+
+async function load(){
+  try{
+    LAST = await apiGet("/api/state");
+    document.getElementById("stamp").textContent =
+      "updated "+new Date().toLocaleTimeString()+" · role "+(LAST.role||"?");
+    render();
+  }catch(e){
+    document.getElementById("stamp").innerHTML = `<span class="fwarn">backend unreachable: ${e.message}</span>`;
+  }
+}
+async function manualRefresh(){
+  const b=document.getElementById("btn-refresh");
+  b.disabled=true;
+  try{
+    LAST = await apiGet("/api/refresh", 40000);
+    document.getElementById("stamp").textContent = "updated "+new Date().toLocaleTimeString()+" (forced)";
+    render();
+  }catch(e){ toast("refresh failed: "+e.message); }
+  b.disabled=false;
+}
+
+/* ── helpers ────────────────────────────────────────────────────────── */
+const esc = s => String(s??"").replace(/[&<>"']/g, c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+function dotCls(on){ return on ? "on" : "off"; }
+function ago(ts){ if(!ts) return "—"; return Math.round(Date.now()/1000 - ts)+"s ago"; }
+
+/* ── card registry ──────────────────────────────────────────────────── */
+/* Each card: {id, host, title, render(data)->html}  — host:null = both */
+const CARDS = [
+  /* ══ redsv cards ══ */
+  {id:"sv-pm2", host:"redsv", title:"PM2 apps", render: d => rowsToggle(d.pm2, "svpm2")},
+  {id:"sv-docker", host:"redsv", title:"Docker containers", render: d => rowsToggle(d.docker, "svdocker")},
+  {id:"sv-llama", host:"redsv", title:"Llama.cpp :1238", render: d => {
+    const l=d.llama||{};
+    return kvRows([["model", l.model||"—"], ["ctx", l.ctx?(l.ctx.toLocaleString()+(l.slots?" · "+l.slots+" slots":"")):"—"],
+      ["state", l.active?("BUSY · "+l.slots_busy+" slot(s) generating"):(l.up?"idle":"down")],
+      ["tok/s", l.tps??0], ["vram", l.vram_total_gb?`${l.vram_used_gb} / ${l.vram_total_gb} GB`:"—"]]);
+  }},
+  {id:"sv-hindsight", host:"redsv", title:"Hindsight :8888", render: d => {
+    const h=d.hindsight||{};
+    return `<div class="row"><div class="info"><span class="dot ${dotCls(h.up)}"></span>
+      <span class="name">${esc(h.activity||"idle")}</span>
+      <div class="meta">${esc(h.detail||"")} · up ${fmtDur(h.uptime_s)} · ${h.rss_mb??0} MB</div></div></div>`;
+  }},
+  {id:"sv-sys", host:"redsv", title:"System", render: d => {
+    const s=d.sys||{}; let h="";
+    if (s.ram_total_gb) h+=kvRows([["RAM", `${s.ram_used_gb} / ${s.ram_total_gb} GB`]]);
+    if (s.cpu_pct!=null) h+=kvRows([["CPU", s.cpu_pct+"%"+(s.cpu_temp?" · "+s.cpu_temp.toFixed(0)+"°C":"")]]);
+    for (const [mp, di] of Object.entries(s.disks||{})){
+      const cls = di.pct>90?"d":(di.pct>75?"w":"");
+      h+=`<div class="kv"><span class="k">disk ${esc(mp)}</span><span class="v">${di.used_gb}/${di.total_gb} GB · ${di.pct}%</span></div>
+          <div class="bar"><i class="${cls}" style="width:${di.pct}%"></i></div>`;
+    }
+    return h||"—";
+  }},
+  {id:"sv-comfy", host:"redsv", title:"ComfyUI (docker)", render: d => {
+    const c=d.comfy||{};
+    return `<div class="row"><div class="info"><span class="dot ${c.state==="WORKING"?"warn":dotCls(c.on)}"></span>
+      <span class="name">${esc(c.state||"STOPPED")}</span>
+      <div class="meta">${c.on?`queue: ${c.running} running · ${c.pending} pending`:"container stopped"}</div></div>
+      <button class="${c.on?"on":"off"}" onclick="toggle('svcomfy','comfyui-redsv',this,${c.on?1:0})">${c.on?"STOP":"START"}</button></div>`;
+  }},
+  {id:"sv-probes", host:"redsv", title:"Probes", render: d => {
+    const st=d.sillytavern||{}, tr=d.translate||{};
+    return `<div class="row"><div class="info"><span class="dot ${dotCls(st.up)}"></span><span class="name">SillyTavern :8000</span><div class="meta">${st.up?"responding":"no response"}</div></div></div>
+      <div class="row"><div class="info"><span class="dot ${dotCls(tr.up)}"></span><span class="name">translate :1239</span><div class="meta">${tr.up?"responding":"no response"}</div></div></div>`;
+  }},
+  {id:"quotas", host:"redsv", title:"AI quotas", render: d => quotaCard(d.quotas||{})},
+  /* ══ redrevival cards ══ */
+  {id:"rv-comfy", host:"redrevival", title:"ComfyUI :8188", render: d => {
+    const c=d.comfy||{};
+    let h=`<div class="row"><div class="info"><span class="dot ${c.state==="WORKING"?"warn":dotCls(c.on)}"></span>
+      <span class="name">${esc(c.state||"STOPPED")}</span>
+      <div class="meta">${c.on?`queue: ${c.running} running · ${c.pending} pending${c.note?" · "+esc(c.note):""}`:"not running"}</div></div>
+      <button class="${c.on?"on":"off"}" onclick="toggle('rvcomfy','comfy',this,${c.on?1:0})">${c.on?"STOP":"START"}</button></div>`;
+    if (c.vram_total){
+      const used=(c.vram_total-c.vram_free).toFixed(1);
+      h+=`<div class="row"><div class="info"><span class="dot ${c.vram_free<6?"warn":"on"}"></span>
+        <span class="name">VRAM ${used} / ${c.vram_total.toFixed(1)} GB</span>
+        <div class="meta">${c.vram_free<6?"low — flush before gaming":"models may stay cached"}</div></div>
+        <button class="mini" onclick="comfyFree(this)">🧹 flush</button></div>`;
+    }
+    h+=`<div class="loghdr" onclick="toggleLog()"><span id="loglabel">▸ live log</span><span style="font-size:10px">${esc(LAST?.comfy_log_detail||"")}</span></div>
+        <div class="logbox" id="logbox"></div>`;
+    return h;
+  }},
+  {id:"rv-apps", host:"redrevival", title:"Windows apps", render: d => rowsToggle(d.apps, "rvapp", a=>a.on?(a.mb+" MB"):"not running")},
+  {id:"rv-services", host:"redrevival", title:"Windows services", render: d => rowsToggle(d.services, "rvsvc", s=>s.status)},
+  {id:"rv-pm2", host:"redrevival", title:"PM2 (WSL)", render: d => rowsToggle(d.pm2, "rvpm2")},
+  {id:"rv-llm", host:"redrevival", title:"Local LLM :8640", render: d => {
+    const l=d.llm||{};
+    let h="";
+    for (const entry of Object.entries(LLM_MODELS)){
+      const key = entry[0], disp = entry[1][1];
+      const active=l.running&&l.loaded===key;
+      h+=`<div class="row"><div class="info"><span class="dot ${active?"on":"off"}"></span>
+        <span class="name">${esc(disp)}</span><div class="meta">${active?"RUNNING · :8640":(l.running?"not loaded":"stopped")}</div></div>
+        ${active?`<button class="on" onclick="toggle('rvllm','llm',this,1)">STOP</button>`
+                :`<button class="off" onclick="toggle('rvllm','${key}',this,0)">PICK</button>`}</div>`;
+    }
+    const v=d.vision||{};
+    const vl=d.vl_api||{};
+    h+=`<div class="row"><div class="info"><span class="dot ${dotCls(v.on)}"></span><span class="name">redsv vision :1238</span><div class="meta">${v.on?"healthy":"down"}</div></div></div>
+        <div class="row"><div class="info"><span class="dot ${dotCls(vl.on)}"></span><span class="name">Vision API :8765</span><div class="meta">${vl.on?("up · "+(vl.models||0)+" models"):"down"}</div></div></div>`;
+    return h;
+  }},
+  {id:"rv-misc", host:"redrevival", title:"redmini & sync", render: d => {
+    const rm=d.redmini||{}, os=d.obsidian_sync||{};
+    const osCls = os.state==="SYNCED"?"on":(os.state==="STALE"?"warn":"off");
+    return `<div class="row"><div class="info"><span class="dot ${rm.on?"on":"off"}"></span><span class="name">${esc(rm.name||"redmini")}</span><div class="meta">${esc(rm.status||"")}</div></div>
+      <button class="${rm.on?"on":"off"}" onclick="toggle('rvredmini','redmini',this,${rm.on?1:0})">${rm.on?"OFF":"ON"}</button></div>
+      <div class="row"><div class="info"><span class="dot ${osCls}"></span><span class="name">Obsidian sync</span>
+      <div class="meta">${esc(os.state||"?")}${os.age_s!=null?" · heartbeat "+os.age_s+"s ago":""}</div></div></div>`;
+  }},
+  {id:"rv-ram", host:"redrevival", title:"RAM", render: d => {
+    const r=d.ram||{}; if(!r.total_gb) return "—";
+    const used=(r.total_gb-r.free_gb).toFixed(1);
+    const pct=Math.round(used/r.total_gb*100);
+    return kvRows([["RAM", `${used} / ${r.total_gb} GB · ${pct}%`]])+
+      `<div class="bar"><i class="${pct>90?"d":pct>75?"w":""}" style="width:${pct}%"></i></div>`;
+  }},
+  {id:"ref", host:null, title:"Services (reference)", render: () => `<div class="reflist">
+    <b>Deck</b>: <code>redsv:8768</code> · <code>redrevival:8778</code><br>
+    ai-status: <code>redsv:8767</code> · <a href="https://redsv.tailb6b666.ts.net/ai-status/" target="_blank">/ai-status/</a><br>
+    Control: <a href="https://redrevival.tailb6b666.ts.net/status" target="_blank">/status</a> · llama <code>redsv:1238/v1</code><br>
+    hindsight <code>redsv:8888</code> · ST <code>redsv:8000</code> · comfy <code>redrevival:8188</code><br>
+    llm <code>redrevival:8640/v1</code> · vl <code>redrevival:8765/v1</code> · downloads <code>redsv:8912</code></div>`},
+];
+const LLM_MODELS = {
+  cydonia: ["Cydonia-24B-v4.3-IQ3_M.gguf","Cydonia 24B v4.3 (RP)"],
+  qwen38: ["Huihui-Qwen3.8-27B-abliterated-UD-IQ3_S.gguf","Qwen3.8 27B abliterated (agent)"],
+};
+
+/* ── render helpers ─────────────────────────────────────────────────── */
+function kvRows(pairs){ return pairs.map(([k,v])=>`<div class="kv"><span class="k">${esc(k)}</span><span class="v">${esc(v)}</span></div>`).join(""); }
+function fmtDur(s){ if(!s) return "—"; if(s<3600) return Math.round(s/60)+"m"; if(s<86400) return (s/3600).toFixed(1)+"h"; return (s/86400).toFixed(1)+"d"; }
+
+function rowsToggle(items, kind, metaFn){
+  if (!items || !items.length) return "—";
+  return items.map(it=>{
+    if (it.error) return `<div class="err">${esc(it.error)}</div>`;
+    const meta = metaFn ? metaFn(it) :
+      (it.status ? it.status + (it.restarts!=null ? " · ↻"+it.restarts : "") + (it.ports ? " · "+it.ports : "") : "");
+    return `<div class="row"><div class="info"><span class="dot ${dotCls(it.on)}"></span>
+      <span class="name">${esc(it.name)}</span><div class="meta">${esc(meta)}</div></div>
+      <button class="${it.on?"on":"off"}" onclick="toggle('${kind}','${esc(it.id)}',this,${it.on?1:0})">${it.on?"STOP":"START"}</button></div>`;
+  }).join("");
+}
+
+/* quota card with sub-tabs */
+let quotaTab = "zai";
+const QTABS = [["zai","Z.AI"],["openrouter","OpenRouter"],["openai","OpenAI"],["tavily","Tavily"],["xai","Grok"]];
+function quotaCard(q){
+  let tabs = QTABS.map(([id,lbl])=>`<button class="${id===quotaTab?"active":""}" onclick="quotaTab='${id}';render()">${lbl}</button>`).join("");
+  const d = q[quotaTab]||{};
+  let body;
+  if (!d.up && d.status==="no_key") body = `<div class="err">no key in env</div>`;
+  else if (!d.up) body = `<div class="err">${esc(d.error||d.detail||"down")}</div>`;
+  else if (quotaTab==="zai"){
+    const pct = p => `<div class="bar"><i class="${p>80?"d":p>50?"w":""}" style="width:${Math.min(100,p||0)}%"></i></div>`;
+    body = `<div class="kv"><span class="k">plan</span><span class="v">${esc(d.level||d.status)}</span></div>
+      <div class="kv"><span class="k">5h window</span><span class="v">${d.h5_pct!=null?d.h5_pct+"%":"—"}</span></div>${pct(d.h5_pct)}
+      <div class="kv"><span class="k">weekly</span><span class="v">${d.weekly_pct!=null?d.weekly_pct+"%":"—"}</span></div>${pct(d.weekly_pct)}
+      <div class="kv"><span class="k">renews</span><span class="v">${d.monthly_reset?new Date(d.monthly_reset*1000).toLocaleDateString():"—"}</span></div>`;
+  } else if (quotaTab==="openrouter"){
+    body = kvRows([["label", d.label||"—"], ["today", "$"+(d.usage_daily||0).toFixed(3)],
+      ["week", "$"+(d.usage_weekly||0).toFixed(3)], ["month", "$"+(d.usage_monthly||0).toFixed(3)],
+      ["total usage", "$"+(d.total_usage||0).toFixed(2)], ["credits", d.total_credits!=null?"$"+Number(d.total_credits).toFixed(2):"—"],
+      ["limit", d.limit_remaining!=null?("$"+Number(d.limit_remaining).toFixed(2)+" left"):"unlimited"]]);
+  } else if (quotaTab==="openai"){
+    body = kvRows([["30d cost", "$"+(d.total_cost_usd||0).toFixed(2)],
+      ["tokens", (d.total_tokens||0).toLocaleString()], ["requests", (d.total_requests||0).toLocaleString()],
+      ["top model", Object.entries(d.by_model||{}).sort((a,b)=>(b[1].input_tokens+b[1].output_tokens)-(a[1].input_tokens+a[1].output_tokens))[0]?.[0]||"—"]]);
+  } else if (quotaTab==="tavily"){
+    body = kvRows([["plan", (d.plan||"—")+(d.plan_usage!=null?` (${d.plan_usage}/${d.plan_limit})`:"")],
+      ["credits", `${d.key_usage??0}/${d.key_limit??0}`],
+      ["search", d.search??0], ["crawl", d.crawl??0], ["extract", d.extract??0]]);
+  } else if (quotaTab==="xai"){
+    body = kvRows([["API credit", "$"+(d.api_balance_usd||0).toFixed(2)], ["Auth credit", "$"+(d.auth_balance_usd||0).toFixed(2)]]);
+  }
+  return `<div class="tabsel">${tabs}</div>` + (body||"—") +
+    `<div class="meta" style="color:var(--dim2);font-size:10.5px;margin-top:6px">${d.ts?"polled "+ago(d.ts):""}</div>`;
+}
+
+/* ── main render ────────────────────────────────────────────────────── */
+function cardOrder(){
+  const ids = CARDS.map(c=>c.id);
+  const saved = (CFG.order||[]).filter(id=>ids.includes(id));
+  return [...saved, ...ids.filter(id=>!saved.includes(id))];
+}
+function render(){
+  if (!LAST) return;
+  const hosts = {};
+  if (LAST.self) hosts[LAST.self.host] = LAST.self;
+  if (LAST.peer) hosts[LAST.peer.host] = LAST.peer;
+  /* health strip */
+  const sv = hosts.redsv||{}, rv = hosts.redrevival||{};
+  const strip = [
+    ["redsv", sv && !sv.error && sv.ts, sv.stale],
+    ["redrevival", rv && !rv.error && rv.ts, rv.stale],
+    ["llama", (sv.llama||{}).up],
+    ["hindsight", (sv.hindsight||{}).up],
+    ["comfy·rv", (rv.comfy||{}).on],
+    ["comfy·sv", (sv.comfy||{}).on],
+    ["ST", (sv.sillytavern||{}).up],
+    ["transl", (sv.translate||{}).up],
+  ].map(([name, up, stale])=>{
+    const cls = up==null?"off":(stale?"warn":(up?"on":"off"));
+    const extra = up&&stale?" · stale":"";
+    return `<span class="it"><span class="dot ${cls}"></span><b>${name}</b>${extra}</span>`;
+  }).join("");
+  document.getElementById("strip").innerHTML = strip;
+
+  /* grid */
+  const tab = CFG.tab||"all";
+  const showOrder = cardOrder();
+  let html = "";
+  for (const id of showOrder){
+    const c = CARDS.find(x=>x.id===id);
+    if (!c) continue;
+    const visible = (CFG.cards||{})[id] !== false;
+    if (!visible) continue;
+    if (tab!=="all" && c.host && c.host!==tab) continue;
+    const d = c.host ? (hosts[c.host]||{}) : {};
+    const stale = c.host && hosts[c.host] && hosts[c.host].stale;
+    const hosttag = c.host ? `<span class="hosttag ${c.host}">${c.host}</span>` : `<span class="hosttag" style="color:var(--dim2);border:1px solid var(--line2)">ref</span>`;
+    let inner;
+    try { inner = c.render(d, hosts); } catch(e){ inner = `<div class="err">render: ${esc(e.message)}</div>`; }
+    html += `<div class="card ${stale?"stale":""}" id="card-${id}" data-host="${c.host||"ref"}">
+      <div class="chead"><h2>${esc(c.title)}</h2>${hosttag}</div>${inner}</div>`;
+  }
+  document.getElementById("grid").innerHTML = html;
+  if (logOpen) pollLog();
+}
+
+/* ── toggles ────────────────────────────────────────────────────────── */
+async function toggle(kind, id, btn, isOn){
+  const action = isOn ? "off" : "on";
+  btn.textContent="…"; btn.className="busy"; btn.disabled=true;
+  try{
+    const r = await fetch(currentOrigin()+"/api/toggle", {method:"POST",
+      headers:{"Content-Type":"application/json","X-Token":TOKEN},
+      body: JSON.stringify({kind, id, action})});
+    if (r.status===409){
+      const d = await r.json();
+      if (confirm((d.msg||"conflict")+"\n\nForce?")){
+        await fetch(currentOrigin()+"/api/toggle", {method:"POST",
+          headers:{"Content-Type":"application/json","X-Token":TOKEN},
+          body: JSON.stringify({kind, id, action, force:true})});
+        toast("force sent");
+      } else toast("cancelled");
+    } else {
+      const d = await r.json();
+      if (d.error) toast("error: "+d.error);
+      else toast(d.msg||"done");
+    }
+  }catch(e){
+    // this origin down → try peer directly
+    try{
+      const alt = otherOrigins()[0];
+      const r2 = await fetch(alt+"/api/toggle", {method:"POST",
+        headers:{"Content-Type":"application/json","X-Token":TOKEN},
+        body: JSON.stringify({kind, id, action})});
+      const d2 = await r2.json();
+      toast((d2.msg||d2.error||"done")+" (via "+alt+")");
+    }catch(e2){ toast("toggle failed: "+e.message); }
+  }
+  btn.disabled=false; await load();
+}
+async function comfyFree(btn){
+  btn.disabled=true; btn.textContent="flushing…";
+  try{
+    const r = await fetch(currentOrigin()+"/api/comfy-free",{method:"POST",
+      headers:{"Content-Type":"application/json","X-Token":TOKEN}, body:"{}"});
+    const d = await r.json();
+    toast(d.msg||(d.ok?"VRAM flushed":"failed"));
+  }catch(e){ toast("flush failed: "+e.message); }
+  btn.disabled=false; await load();
+}
+
+/* ── comfy log tail ─────────────────────────────────────────────────── */
+let logOpen=false, logLast="";
+function toggleLog(){
+  logOpen=!logOpen;
+  document.getElementById("loglabel").textContent=(logOpen?"▾":"▸")+" live log";
+  document.getElementById("logbox").classList.toggle("show", logOpen);
+  if (logOpen) pollLog();
+}
+async function pollLog(){
+  const box=document.getElementById("logbox");
+  if (!logOpen || !box) return;
+  try{
+    const d = await apiGet("/api/comfy-log", 8000);
+    const last=(d.lines||[]).slice(-1)[0]||"";
+    if (last!==logLast){
+      logLast=last;
+      const stick=(box.scrollTop+box.clientHeight)>=box.scrollHeight-40;
+      box.textContent=(d.lines||[]).join("\n");
+      if (stick) box.scrollTop=box.scrollHeight;
+    }
+  }catch(e){ box.textContent="log fetch failed"; }
+  setTimeout(pollLog, 3000);
+}
+
+/* ── settings UI ────────────────────────────────────────────────────── */
+function openSettings(){
+  const el=document.getElementById("s-cards");
+  el.innerHTML = cardOrder().map(id=>{
+    const c=CARDS.find(x=>x.id===id);
+    const vis=(CFG.cards||{})[id]!==false;
+    return `<div class="crow">
+      <input type="checkbox" ${vis?"checked":""} onchange="CFG.cards['${id}']=this.checked;saveCfg();render()">
+      <span>${esc(c.title)} <small style="color:var(--dim2)">(${c.host||"ref"})</small></span>
+      <button class="mini" onclick="moveCard('${id}',-1)">↑</button>
+      <button class="mini" onclick="moveCard('${id}',1)">↓</button></div>`;
+  }).join("");
+  document.getElementById("settings").classList.add("show");
+}
+function closeSettings(){ document.getElementById("settings").classList.remove("show"); }
+function moveCard(id, dir){
+  const ord=cardOrder();
+  const i=ord.indexOf(id), j=i+dir;
+  if (j<0||j>=ord.length) return;
+  [ord[i],ord[j]]=[ord[j],ord[i]];
+  CFG.order=ord; saveCfg(); render(); openSettings();
+}
+function resetSettings(){ CFG={...DEF_CFG, cards:{}, order:[], tab:CFG.tab}; saveCfg(); applyCfg(); render(); openSettings(); toast("reset"); }
+document.addEventListener("keydown", e=>{ if(e.key==="Escape") closeSettings(); });
+
+/* ── boot ───────────────────────────────────────────────────────────── */
+applyCfg();
+document.querySelectorAll("#host-tabs button").forEach(b=>b.classList.toggle("active", (b.dataset.tab===(CFG.tab||"all"))));
+load();
+if (CFG.poll>0) pollTimer=setInterval(load, CFG.poll*1000);
+</script>
+</body>
+</html>

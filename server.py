@@ -1,0 +1,1206 @@
+#!/usr/bin/env python3
+"""Deck — unified fleet status/control dashboard (replaces ai-status + RedRevival Control).
+
+ONE codebase, deployed on BOTH hosts. ROLE config selects native collectors:
+  role=redsv      → redsv collectors native (pm2, docker, llama :1238, hindsight :8888,
+                    quotas, sys/disk, ST/translate probes, comfy docker) + redrevival
+                    over tailscale HTTP peer fetch (SSH fallback)
+  role=redrevival → Windows collectors native (apps, services, wsl pm2, comfy :8188,
+                    llm :8640, redmini, obsidian-sync) + redsv over peer fetch
+
+HA: /api/state always aggregates BOTH hosts (peer marked stale when down).
+Frontend auto-fails-over to the other origin if this instance dies.
+
+Stdlib only. Single file. Keys read from ~/.hermes/.env (same proven layer as
+ai-status); Vaultwarden (redpi vault) is the rotation source of truth.
+"""
+from __future__ import annotations
+import json
+import os
+import re
+import ssl
+import subprocess
+import socketserver
+import threading
+import time
+import urllib.request
+import urllib.error
+import http.server
+from collections import deque
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+# ── config ────────────────────────────────────────────────────────────────
+def _load_cfg():
+    with open(os.path.join(HERE, "config.json")) as f:
+        return json.load(f)
+
+CFG = _load_cfg()
+ROLE = os.environ.get("DECK_ROLE") or CFG.get("role") or "redsv"
+PORT = int(os.environ.get("DECK_PORT") or CFG.get("port") or (8768 if ROLE == "redsv" else 8778))
+TOKEN = os.environ.get("DECK_TOKEN") or CFG.get("token") or "deck-fleet-2026"
+PEER_URL = (os.environ.get("DECK_PEER_URL") or CFG.get("peer_url") or "").rstrip("/")
+ENV_PATH = "/home/nothings/.hermes/.env"
+
+SV_TS = "redsv.tailb6b666.ts.net"          # redsv tailscale name
+RV_TS = "redrevival.tailb6b666.ts.net"     # redrevival tailscale name
+
+# ssh redsv → redrevival (WSL sshd, key verified 2026-11-29)
+SSH_RV = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+          "-o", "ConnectTimeout=6", "-i", os.path.expanduser("~/.ssh/id_ed25519"),
+          "nothings@" + RV_TS]
+# ssh redrevival → redsv (Windows OpenSSH → key dashboard_redsv, proven in tmp-status)
+if os.name == "nt":
+    SSH_SV = ["C:\\Windows\\System32\\OpenSSH\\ssh.exe",
+              "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+              "-i", "C:\\Users\\nothings\\.ssh\\dashboard_redsv",
+              "nothings@redsv"]
+PS = "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"  # interop path (WSL on redrevival)
+PS_WIN = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"  # native on rev
+WSL_EXE_WIN = r"C:\Windows\System32\wsl.exe"
+WSL_EXE_INTEROP = "/mnt/c/Windows/System32/wsl.exe"
+ON_RV = (ROLE == "redrevival")  # running on redrevival WSL → use interop directly, no SSH
+
+def ps_cmd(script, timeout=20):
+    """Run PowerShell: native on Windows python, interop on redrevival WSL, SSH from redsv."""
+    if os.name == "nt":
+        return run([PS_WIN, "-NoProfile", "-NonInteractive", "-Command", script], timeout)
+    if ON_RV:
+        return run([PS, "-NoProfile", "-NonInteractive", "-Command", script], timeout)
+    return ssh_rv(PS + " -NoProfile -NonInteractive -Command \"%s\""
+                  % script.replace('"', '\\"'), timeout)
+
+def wsl_pm2_cmd(args, timeout=45):
+    """Run a command inside redrevival's Ubuntu: directly when we ARE that WSL,
+    via wsl.exe when on Windows python, via SSH when on redsv."""
+    if ON_RV and os.name != "nt":
+        return run(["bash", "-lc", args], timeout)
+    if os.name == "nt":
+        return run([WSL_EXE_WIN, "-d", "Ubuntu", "-u", "nothings", "bash", "-lc", args], timeout)
+    return ssh_rv("export PATH=/home/nothings/.local/bin:$PATH; " + args, timeout)
+
+def log(msg):
+    print("[%s] %s" % (time.strftime("%H:%M:%S"), msg), flush=True)
+
+# ── generic http helpers ──────────────────────────────────────────────────
+def fetch(url, timeout=2.0):
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "deck/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", errors="replace")
+    except Exception:
+        return None
+
+def fetch_json(url, timeout=2.0):
+    t = fetch(url, timeout)
+    if t is None:
+        return None
+    try:
+        return json.loads(t)
+    except Exception:
+        return None
+
+def run(cmd, timeout=25, extra_env=None):
+    """Run command; Windows-aware decode. Returns (stdout, stderr)."""
+    try:
+        kw = {"capture_output": True, "timeout": timeout}
+        if os.name == "nt":
+            kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW (user rule)
+        if extra_env:
+            kw["env"] = {**os.environ, **extra_env}
+        p = subprocess.run(cmd, **kw)
+        dec = lambda b: b.decode("utf-8", errors="replace") if b else ""
+        return dec(p.stdout), dec(p.stderr)
+    except Exception as e:
+        return "", str(e)
+
+def ssh_rv(script, timeout=25):
+    """Run a command inside redrevival's WSL (interop-capable)."""
+    out, err = run(SSH_RV + [script], timeout=timeout)
+    return out, err
+
+# ═══════════════════════════════ shared state ════════════════════════════
+class State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.quotas = {}      # provider -> dict (zai/tavily/openai/xai/openrouter)
+        self.sv = {}          # redsv native collector snapshot
+        self.rv = {}          # redrevival snapshot (native on rev role / ssh-fallback on sv)
+        self.peer_fetched_at = 0.0
+        self.peer_up = None
+        self.comfy_log = {"lines": [], "detail": "not started"}
+        self.errors = deque(maxlen=40)
+
+S = State()
+
+def qerr(provider, msg):
+    with S.lock:
+        S.errors.append((time.time(), "%s: %s" % (provider, str(msg)[:150])))
+        S.quotas.setdefault(provider, {})["up"] = False
+
+# ═══════════════════════ quota key layer ═════════════════════════════════
+def _env_key(prefix, suffix="API_KEY"):
+    """Read {prefix}_{suffix} from the fleet env file. Exact suffix match only —
+    API_KEY / ADMIN_KEY / MANAGEMENT_KEY are different keys with different perms."""
+    try:
+        with open(ENV_PATH) as f:
+            for line in f:
+                if line.startswith(prefix + "_" + suffix + "="):
+                    return line.split("=", 1)[1].strip()
+    except FileNotFoundError:
+        pass
+    return None
+
+def _get_json_auth(url, key, timeout=15, hdr_extra=None):
+    try:
+        headers = {"Authorization": "Bearer " + key, "User-Agent": "curl/8.5.0"}
+        if hdr_extra:
+            headers.update(hdr_extra)
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        retry_after = e.headers.get("Retry-After") if e.headers else None
+        out = {"_error": "%d: %s" % (e.code, e.read().decode(errors="replace")[:200])}
+        if e.code == 429:
+            out["_retry_after"] = float(retry_after) if retry_after else 600.0
+        return out
+    except Exception as e:
+        return {"_error": str(e)[:200]}
+
+# ═══════════════════════ quota pollers (ported from ai-status) ═══════════
+ZAI_QUOTA_URL = "https://api.z.ai/api/monitor/usage/quota/limit"
+TAVILY_USAGE_URL = "https://api.tavily.com/usage"
+OPENAI_COSTS_URL = "https://api.openai.com/v1/organization/costs"
+XAI_API_KEY_URL = "https://api.x.ai/v1/api-key"
+XAI_BALANCE_URL_PREFIX = "https://management-api.x.ai/v1/billing/teams/"
+OPENROUTER_KEY_URL = "https://openrouter.ai/api/v1/key"
+OPENROUTER_CREDITS_URL = "https://openrouter.ai/api/v1/credits"
+
+def poll_zai(ev):
+    while True:
+        try:
+            key = _env_key("ZAI")
+            if not key:
+                with S.lock:
+                    S.quotas["zai"] = {"up": False, "status": "no_key"}
+                ev.wait(60); continue
+            kid, secret = key.split(".", 1)
+            try:
+                import jwt as _jwt
+            except ImportError:
+                subprocess.check_call(["/usr/bin/python3", "-m", "pip", "install", "--user", "pyjwt"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                import jwt as _jwt
+            ts = int(time.time())
+            token = _jwt.encode({"api_key": kid, "exp": ts + 60, "timestamp": ts},
+                                secret, algorithm="HS256",
+                                headers={"alg": "HS256", "sign_type": "SIGN"})
+            resp = _get_json_auth(ZAI_QUOTA_URL, token, timeout=12)
+            # z.ai wants the raw JWT in Authorization (no Bearer) — retry shape
+            if resp.get("_error"):
+                req = urllib.request.Request(ZAI_QUOTA_URL,
+                    headers={"Authorization": token, "User-Agent": "curl/8.5.0"})
+                try:
+                    with urllib.request.urlopen(req, timeout=12) as r:
+                        resp = json.loads(r.read())
+                except Exception as e2:
+                    resp = {"_error": str(e2)[:200]}
+            err = resp.get("_error")
+            if err:
+                body = err
+                if "1113" in body:
+                    with S.lock:
+                        S.quotas["zai"] = {"up": True, "status": "exhausted",
+                                           "detail": "Plan exhausted — top up at z.ai",
+                                           "ts": time.time()}
+                else:
+                    qerr("zai", body)
+            else:
+                d = resp.get("data", {})
+                h5 = wk = None
+                h5r = wkr = mo_r = 0
+                for lim in d.get("limits", []):
+                    pct = lim.get("percentage")
+                    reset = (lim.get("nextResetTime") or 0) / 1000.0
+                    if lim.get("type") == "TIME_LIMIT":
+                        mo_r = reset
+                    elif lim.get("type") == "TOKENS_LIMIT":
+                        if lim.get("unit") == 3:
+                            h5, h5r = pct, reset
+                        elif lim.get("unit") == 6:
+                            wk, wkr = pct, reset
+                with S.lock:
+                    S.quotas["zai"] = {"up": True, "status": "active",
+                                       "level": d.get("level", "?"),
+                                       "h5_pct": h5, "h5_reset": h5r,
+                                       "weekly_pct": wk, "weekly_reset": wkr,
+                                       "monthly_reset": mo_r, "ts": time.time()}
+        except Exception as e:
+            qerr("zai", e)
+        ev.wait(60)
+
+def poll_tavily(ev):
+    backoff = [0.0]
+    while True:
+        if backoff[0] > time.time():
+            ev.wait(30); continue
+        try:
+            key = _env_key("TAVILY")
+            if not key:
+                with S.lock:
+                    S.quotas["tavily"] = {"up": False, "status": "no_key"}
+                ev.wait(60); continue
+            data = _get_json_auth(TAVILY_USAGE_URL, key)
+            if data.get("_error"):
+                if data.get("_retry_after"):
+                    backoff[0] = time.time() + max(1800.0, data["_retry_after"])
+                    qerr("tavily", "429 backoff %ds" % int(max(600.0, data["_retry_after"])))
+                else:
+                    with S.lock:
+                        S.quotas.setdefault("tavily", {})["detail"] = data["_error"][:100]
+                        if not S.quotas["tavily"].get("ts"):
+                            S.quotas["tavily"]["up"] = False
+            else:
+                def _i(v):
+                    try: return int(v)
+                    except (TypeError, ValueError): return 0
+                kd = data.get("key", {}) or {}
+                ad = data.get("account", {}) or {}
+                with S.lock:
+                    S.quotas["tavily"] = {
+                        "up": True,
+                        "key_usage": _i(kd.get("usage")), "key_limit": _i(kd.get("limit")),
+                        "search": _i(kd.get("search_usage")), "crawl": _i(kd.get("crawl_usage")),
+                        "extract": _i(kd.get("extract_usage")), "map": _i(kd.get("map_usage")),
+                        "plan": ad.get("current_plan", "") or "",
+                        "plan_usage": _i(ad.get("plan_usage")), "plan_limit": _i(ad.get("plan_limit")),
+                        "paygo_usage": _i(ad.get("paygo_usage")), "paygo_limit": _i(ad.get("paygo_limit")),
+                        "ts": time.time()}
+        except Exception as e:
+            qerr("tavily", e)
+        ev.wait(60.0 if not S.quotas.get("tavily", {}).get("ts") else 600.0)
+
+def poll_openai(ev):
+    while True:
+        try:
+            key = _env_key("OPENAI", "ADMIN_KEY")
+            if not key:
+                with S.lock:
+                    S.quotas["openai"] = {"up": False, "status": "no_admin_key"}
+                ev.wait(120); continue
+            now = int(time.time())
+            q = "start_time=%d&end_time=%d&bucket_width=1d&limit=31" % (now - 30 * 86400, now)
+            costs = _get_json_auth(OPENAI_COSTS_URL + "?" + q, key)
+            if costs.get("_error"):
+                with S.lock:
+                    S.quotas["openai"] = {"up": False, "error": costs["_error"][:120],
+                                          "perms_error": "401" in costs["_error"]}
+                    S.errors.append((time.time(), "openai: " + costs["_error"][:120]))
+            else:
+                by_model, total_cost, total_tokens, total_requests = {}, 0.0, 0, 0
+                for bucket in (costs.get("data") or []):
+                    for r in (bucket.get("results") or []):
+                        model = r.get("model") or r.get("line_item") or "unknown"
+                        amt = r.get("amount", {})
+                        v = float(amt.get("value", 0) or 0) if isinstance(amt, dict) else 0.0
+                        it = r.get("input_tokens") or r.get("num_input_tokens") or 0
+                        ot = r.get("output_tokens") or r.get("num_output_tokens") or 0
+                        nr = r.get("num_model_requests") or r.get("num_requests") or 0
+                        e0 = by_model.setdefault(model, {"input_tokens": 0, "output_tokens": 0, "requests": 0})
+                        e0["input_tokens"] += it; e0["output_tokens"] += ot; e0["requests"] += nr
+                        total_tokens += it + ot; total_requests += nr; total_cost += v
+                with S.lock:
+                    S.quotas["openai"] = {"up": True, "total_cost_usd": round(total_cost, 2),
+                                          "total_tokens": total_tokens,
+                                          "total_requests": total_requests,
+                                          "by_model": by_model, "ts": time.time()}
+        except Exception as e:
+            qerr("openai", e)
+        ev.wait(60)
+
+def poll_xai(ev):
+    """Grok credits: API product + Auth product from team prepaid allocation."""
+    while True:
+        try:
+            mgmt = _env_key("XAI", "MANAGEMENT_KEY")
+            if not mgmt:
+                with S.lock:
+                    S.quotas["xai"] = {"up": False, "status": "no_management_key"}
+                ev.wait(120); continue
+            ak = _get_json_auth(XAI_API_KEY_URL, mgmt)
+            if ak.get("_error"):
+                qerr("xai", ak["_error"]); ev.wait(60); continue
+            team = ak.get("team_id", "")
+            bal = _get_json_auth(XAI_BALANCE_URL_PREFIX + team + "/prepaid/balance", mgmt)
+            inv = _get_json_auth(XAI_BALANCE_URL_PREFIX + team + "/postpaid/invoice/preview", mgmt)
+            if bal.get("_error") and inv.get("_error"):
+                qerr("xai", bal.get("_error") or inv.get("_error"))
+                with S.lock:
+                    S.quotas["xai"] = {"up": False, "error": (bal.get("_error") or inv.get("_error"))[:120]}
+                ev.wait(60); continue
+            ci = inv.get("coreInvoice") or {}
+            try:
+                api_prepaid = abs(float((ci.get("prepaidCredits") or {}).get("val", "0") or 0))
+                api_used = abs(float((ci.get("prepaidCreditsUsed") or {}).get("val", "0") or 0))
+            except (TypeError, ValueError):
+                api_prepaid = api_used = 0.0
+            try:
+                team_prepaid = abs(float((bal.get("total") or {}).get("val", "0") or 0))
+            except (TypeError, ValueError):
+                team_prepaid = 0.0
+            api_bal = max(0.0, api_prepaid - api_used) / 100.0
+            auth_bal = max(0.0, team_prepaid - api_prepaid) / 100.0
+            with S.lock:
+                S.quotas["xai"] = {"up": True, "team_id": team,
+                                   "api_balance_usd": round(api_bal, 2),
+                                   "auth_balance_usd": round(auth_bal, 2),
+                                   "ts": time.time()}
+        except Exception as e:
+            qerr("xai", e)
+        ev.wait(60)
+
+def poll_openrouter(ev):
+    while True:
+        try:
+            key = _env_key("OPENROUTER")
+            if not key:
+                with S.lock:
+                    S.quotas["openrouter"] = {"up": False, "status": "no_key"}
+                ev.wait(120); continue
+            k = _get_json_auth(OPENROUTER_KEY_URL, key)
+            c = _get_json_auth(OPENROUTER_CREDITS_URL, key)
+            if k.get("_error") or c.get("_error"):
+                qerr("openrouter", k.get("_error") or c.get("_error"))
+            else:
+                kd, cd = k.get("data", {}), c.get("data", {})
+                with S.lock:
+                    S.quotas["openrouter"] = {
+                        "up": True, "label": kd.get("label", ""),
+                        "usage_total": float(kd.get("usage", 0) or 0),
+                        "usage_daily": float(kd.get("usage_daily", 0) or 0),
+                        "usage_weekly": float(kd.get("usage_weekly", 0) or 0),
+                        "usage_monthly": float(kd.get("usage_monthly", 0) or 0),
+                        "limit": kd.get("limit"), "limit_remaining": kd.get("limit_remaining"),
+                        "total_credits": cd.get("total_credits"),
+                        "total_usage": cd.get("total_usage"),
+                        "is_free_tier": bool(kd.get("is_free_tier", False)),
+                        "ts": time.time()}
+        except Exception as e:
+            qerr("openrouter", e)
+        ev.wait(60)
+
+# ═══════════════════════ redsv native collectors ═════════════════════════
+def parse_prom(text, *names):
+    out = {}
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([0-9eE+\-\.]+)\s*$", line)
+        if m and m.group(1) in names:
+            try:
+                out[m.group(1)] = float(m.group(3))
+            except ValueError:
+                pass
+    return out
+
+def sv_pm2():
+    out, err = run(["bash", "-lc", "export PATH=$HOME/.local/bin:$PATH; pm2 jlist"], timeout=30)
+    try:
+        data = json.loads(out.strip().splitlines()[-1])
+        apps = [{"id": p["name"], "name": p["name"], "on": p["pm2_env"]["status"] == "online",
+                 "status": p["pm2_env"]["status"], "restarts": p["pm2_env"]["restart_time"]}
+                for p in data if not p["name"].startswith("PM2")]
+        apps.sort(key=lambda p: (not p["on"], p["name"]))
+        return apps
+    except Exception:
+        return [{"error": (err or out or "pm2 failed").strip()[:200]}]
+
+def sv_docker():
+    out, err = run(["bash", "-lc", 'docker ps -a --format "{{.Names}}|{{.Status}}|{{.Ports}}"'], timeout=25)
+    cs = []
+    for line in (out or "").strip().splitlines():
+        parts = line.split("|", 2)
+        if len(parts) == 3:
+            ports = parts[2].replace("0.0.0.0:", "").replace("[::]:", "").replace("/tcp", "")
+            cs.append({"id": parts[0], "name": parts[0], "on": "Up" in parts[1],
+                       "status": parts[1], "ports": ports})
+    if not cs and err:
+        return [{"error": err.strip()[:200]}]
+    cs.sort(key=lambda c: (not c["on"], c["name"]))
+    return cs
+
+def sv_llama():
+    H = "http://127.0.0.1:1238"
+    d = {}
+    health = fetch_json(H + "/health", 2.0)
+    d["up"] = bool(health and health.get("status") == "ok")
+    props = fetch_json(H + "/props", 2.0) or {}
+    if props:
+        alias = props.get("model_alias", "")
+        if alias:
+            d["model"] = alias.split("/")[-1]
+        ctx = int(props.get("default_generation_settings", {}).get("n_ctx", 0))
+        if ctx:
+            d["ctx"] = ctx
+        if props.get("n_parallel"):
+            d["slots"] = int(props["n_parallel"])
+    slots = fetch_json(H + "/slots", 2.0) or []
+    busy = [s for s in slots if s.get("is_processing")]
+    d["slots_busy"] = len(busy)
+    d["active"] = bool(busy)
+    m = fetch(H + "/metrics", 1.5)
+    if m:
+        mv = parse_prom(m, "llamacpp:predicted_tokens_seconds", "llamacpp:requests_processing")
+        d["tps"] = round(mv.get("llamacpp:predicted_tokens_seconds", 0.0), 1)
+    try:
+        out = run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
+                   "--format=csv,noheader,nounits"], timeout=5)[0]
+        used, total = out.strip().splitlines()[0].split(",")
+        d["vram_used_gb"] = round(float(used) / 1024, 1)
+        d["vram_total_gb"] = round(float(total) / 1024, 1)
+    except Exception:
+        pass
+    return d
+
+_HMAP = {
+    "hindsight_retain_documents_total": "messages_created_total",
+    "hindsight_llm_calls_total": "dialectic_calls_total",
+    "hindsight_llm_tokens_output_tokens_total": "dreamer_tokens_processed_total",
+    "hindsight_operation_operations_total": "deriver_queue_items_processed_total",
+}
+_HC = {v: 0.0 for v in _HMAP.values()}
+_HC["process_start_time_seconds"] = 0.0
+_HC["process_resident_memory_bytes"] = 0.0
+_HL = threading.Lock()
+
+def sv_hindsight():
+    text = fetch("http://127.0.0.1:8888/metrics", 2.0)
+    d = {"up": bool(text)}
+    if not text:
+        return d
+    with _HL:
+        vals = {}
+        for ln in text.splitlines():
+            m = re.match(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([0-9eE+\-\.]+)\s*$", ln.strip())
+            if not m:
+                continue
+            n = _HMAP.get(m.group(1), m.group(1))
+            if n in _HC:
+                try:
+                    vals[n] = float(m.group(3))
+                except ValueError:
+                    pass
+        activity, detail = "idle", "no recent activity"
+        for k, v in vals.items():
+            if k == "process_start_time_seconds":
+                d["uptime_s"] = int(time.time() - v) if v else 0
+            elif k == "process_resident_memory_bytes":
+                d["rss_mb"] = int(v / 1048576)
+            else:
+                delta = v - _HC[k]
+                if delta > 0:
+                    if k == "dialectic_calls_total":
+                        activity, detail = "thinking", "%d chat calls recently" % int(delta)
+                    elif k == "dreamer_tokens_processed_total":
+                        activity, detail = "dreaming", "%d dream tokens recently" % int(delta)
+                    elif k == "deriver_queue_items_processed_total":
+                        activity, detail = "working", "%d deriver tasks recently" % int(delta)
+                    elif k == "messages_created_total":
+                        activity, detail = "saving", "%d messages stored recently" % int(delta)
+                _HC[k] = v
+        d["activity"] = activity
+        d["detail"] = detail
+    return d
+
+def sv_sys():
+    d = {}
+    try:
+        with open("/proc/stat") as f:
+            cols = [int(x) for x in f.readline().split()[1:]]
+            d["cpu_pct"] = round(max(0.0, (1 - cols[3] / max(1, sum(cols))) * 100), 1)
+    except Exception:
+        pass
+    try:
+        mem = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    mem[k.strip()] = int(v.split()[0])
+        tot = mem.get("MemTotal", 0) / 1048576
+        av = mem.get("MemAvailable", 0) / 1048576
+        d["ram_used_gb"] = round(tot - av, 1)
+        d["ram_total_gb"] = round(tot, 1)
+    except Exception:
+        pass
+    try:
+        for z in range(5):
+            with open("/sys/class/thermal/thermal_zone%d/type" % z) as f:
+                if "x86" in f.read():
+                    with open("/sys/class/thermal/thermal_zone%d/temp" % z) as f2:
+                        d["cpu_temp"] = int(f2.read().strip()) / 1000.0
+                    break
+    except Exception:
+        pass
+    disks = {}
+    for mp in ("/", "/mnt/i", "/mnt/nas4tb"):
+        out, _ = run(["df", "-BG", "--output=size,used,pcent", mp], timeout=5)
+        try:
+            line = out.strip().splitlines()[1].split()
+            disks[mp] = {"total_gb": int(line[0].rstrip("G")), "used_gb": int(line[1].rstrip("G")),
+                         "pct": int(line[2].rstrip("%"))}
+        except Exception:
+            pass
+    d["disks"] = disks
+    return d
+
+def sv_probe(port, path="/", name=""):
+    ok = fetch("http://127.0.0.1:%d%s" % (port, path), 3.0)
+    return {"up": ok is not None, "port": port}
+
+def sv_comfy():
+    """redsv ComfyUI (docker comfyui-redsv, TLS :8188)."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    q = None
+    try:
+        with urllib.request.urlopen("https://127.0.0.1:8188/queue", timeout=5, context=ctx) as r:
+            q = json.loads(r.read())
+    except Exception:
+        pass
+    if q is not None:
+        running = len(q.get("queue_running", []))
+        return {"on": True, "state": "WORKING" if running else "RUNNING",
+                "running": running, "pending": len(q.get("queue_pending", []))}
+    # distinguish stopped container from API busy
+    out, _ = run(["bash", "-lc", "docker ps --format '{{.Names}}'"], timeout=15)
+    if "comfyui-redsv" in out:
+        return {"on": True, "state": "RUNNING", "running": 0, "pending": 0, "note": "queue probe failed"}
+    return {"on": False, "state": "STOPPED", "running": 0, "pending": 0}
+
+def collect_sv():
+    return {
+        "pm2": sv_pm2(),
+        "docker": sv_docker(),
+        "llama": sv_llama(),
+        "hindsight": sv_hindsight(),
+        "sys": sv_sys(),
+        "sillytavern": sv_probe(8000),
+        "translate": sv_probe(1239, "/health"),
+        "comfy": sv_comfy(),
+        "quotas": dict(S.quotas),
+        "ts": time.time(),
+    }
+
+# ═══════════════════════ redrevival native collectors ════════════════════
+def ps_json(script, timeout=25):
+    out, _ = ps_cmd(script + " | ConvertTo-Json -Compress -Depth 3", timeout)
+    try:
+        return json.loads(out)
+    except Exception:
+        return None
+
+SERVICES_RV = {
+    "splashtop": ("SplashtopRemoteService", "Splashtop Remote"),
+    "chromoting": ("chromoting", "Chrome Remote Desktop"),
+    "apollo": ("ApolloService", "Apollo (Sunshine)"),
+}
+APPS_RV = {
+    "ableton": ("Ableton Live 12 Suite", "Ableton Live 12 Suite"),
+    "framepacer": ("framepacer", "FramePacer"),
+    "chrome": ("chrome", "Chrome"),
+    "vertoxr": ("vertoxr", "VertoXR"),
+}
+APPS_EXE = {
+    "ableton": r"C:\ProgramData\Ableton\Live 12 Suite\Program\Ableton Live 12 Suite.exe",
+    "framepacer": r"C:\Program Files (x86)\Steam\steamapps\common\framepacer\framepacer.exe",
+    "chrome": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+    "vertoxr": r"C:\Program Files\verto_xr\vertoxr.exe",
+}
+
+def rv_processes():
+    tracked = ",".join("'%s'" % v[0] for v in APPS_RV.values())
+    data = ps_json("Get-Process | Where-Object { ($_.WorkingSet64 -gt 60MB -and "
+                   "$_.Name -notin @('System','Idle','Registry','Memory Compression','Secure System')) "
+                   "-or $_.Name -in @(%s) } | "
+                   "Select-Object ProcessName, Id, WorkingSet64" % tracked)
+    procs = {}
+    if isinstance(data, dict):
+        data = [data]
+    for p in data or []:
+        name = p.get("ProcessName", "")
+        e = procs.setdefault(name, {"count": 0, "mb": 0})
+        e["count"] += 1
+        e["mb"] += int(p.get("WorkingSet64", 0) / 1048576)
+    return procs
+
+def rv_state_collect():
+    """Native redrevival collectors (proven tmp-status code)."""
+    d = {"ts": time.time()}
+    procs = rv_processes()
+    # ram
+    r = ps_json("Get-CimInstance Win32_OperatingSystem | Select-Object "
+                "TotalVisibleMemorySize, FreePhysicalMemory")
+    if r:
+        d["ram"] = {"total_gb": round(int(r["TotalVisibleMemorySize"]) / 1048576, 1),
+                    "free_gb": round(int(r["FreePhysicalMemory"]) / 1048576, 1)}
+    # apps
+    apps = []
+    for key, (pname, disp) in APPS_RV.items():
+        info = procs.get(pname)
+        apps.append({"id": key, "name": disp, "on": bool(info), "mb": info["mb"] if info else 0})
+    d["apps"] = apps
+    # services
+    svc = ps_json("Get-Service -Name %s | Select-Object Name, Status" %
+                  ",".join(v[0] for v in SERVICES_RV.values()))
+    STATUS = {1: "Stopped", 2: "StartPending", 3: "StopPending", 4: "Running",
+              5: "ContinuePending", 6: "PausePending", 7: "Paused"}
+    smap = {}
+    if isinstance(svc, dict):
+        svc = [svc]
+    for s in svc or []:
+        st = s.get("Status")
+        smap[s["Name"]] = STATUS.get(st, st) if isinstance(st, int) else st
+    d["services"] = [{"id": k, "name": SERVICES_RV[k][1], "on": smap.get(SERVICES_RV[k][0]) == "Running",
+                      "status": smap.get(SERVICES_RV[k][0], "Unknown")} for k in SERVICES_RV]
+    # pm2 (wsl)
+    out, err = wsl_pm2_cmd("export PATH=/home/nothings/.local/bin:$PATH; pm2 jlist", 30)
+    try:
+        data = json.loads(out.strip().splitlines()[-1])
+        pm2 = [{"id": p["name"], "name": p["name"], "on": p["pm2_env"]["status"] == "online",
+                "status": p["pm2_env"]["status"], "restarts": p["pm2_env"]["restart_time"]}
+               for p in data if not p["name"].startswith("PM2")]
+        pm2.sort(key=lambda p: (not p["on"], p["name"]))
+        d["pm2"] = pm2
+    except Exception:
+        d["pm2"] = [{"error": (err or out or "pm2 failed").strip()[:200]}]
+    # comfy
+    d["comfy"] = rv_comfy_state()
+    # llm
+    d["llm"] = rv_llm_state()
+    # redmini
+    d["redmini"] = rv_redmini_state()
+    # obsidian sync heartbeat
+    d["obsidian_sync"] = rv_obsidian_state()
+    # vision (redsv llama) probe
+    v = fetch_json("http://%s:1238/health" % SV_TS, 5.0)
+    d["vision"] = {"on": bool(v and v.get("status") == "ok")}
+    # vl api :8765
+    vl = fetch_json("http://127.0.0.1:8765/v1/models", 5.0)
+    d["vl_api"] = {"on": bool(vl and vl.get("data")), "models": len((vl or {}).get("data", []) or [])}
+    return d
+
+_tls_ctx = ssl.create_default_context()
+
+def _insecure_ctx():
+    c = ssl.create_default_context()
+    c.check_hostname = False
+    c.verify_mode = ssl.CERT_NONE
+    return c
+
+def rv_comfy_api(path, timeout=8):
+    try:
+        with urllib.request.urlopen("https://127.0.0.1:8188" + path, timeout=timeout,
+                                    context=_insecure_ctx()) as r:
+            return json.loads(r.read())
+    except Exception:
+        return None
+
+def rv_comfy_pids():
+    out, _ = ps_cmd("Get-CimInstance Win32_Process -Filter \"Name='python.exe'\" | "
+                    "Where-Object { $_.CommandLine -match 'main\\.py' } | "
+                    "Select-Object -ExpandProperty ProcessId", 20)
+    return [int(x) for x in out.split() if x.strip().isdigit()]
+
+def rv_comfy_state():
+    q = rv_comfy_api("/queue")
+    st = rv_comfy_api("/system_stats")
+    vfree = vtotal = None
+    if st:
+        try:
+            dev = st["devices"][0]
+            vfree = round(dev["vram_free"] / 1e9, 1)
+            vtotal = round(dev["vram_total"] / 1e9, 1)
+        except Exception:
+            pass
+    if q is not None:
+        running = len(q.get("queue_running", []))
+        return {"state": "WORKING" if running else "RUNNING", "running": running,
+                "pending": len(q.get("queue_pending", [])),
+                "vram_free": vfree, "vram_total": vtotal, "on": True}
+    if rv_comfy_pids():
+        return {"state": "RUNNING", "running": 0, "pending": 0, "note": "API busy",
+                "vram_free": vfree, "vram_total": vtotal, "on": True}
+    return {"state": "STOPPED", "running": 0, "pending": 0, "on": False}
+
+LLM_MODELS_RV = {
+    "cydonia": ("Cydonia-24B-v4.3-IQ3_M.gguf", "Cydonia 24B v4.3 (RP)", 24576),
+    "qwen38": ("Huihui-Qwen3.8-27B-abliterated-UD-IQ3_S.gguf", "Qwen3.8 27B abliterated (agent)", 16384),
+}
+
+def rv_llm_state():
+    out, _ = ps_cmd("(Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue).Count", 20)
+    pids = int(out.strip()) if out.strip().isdigit() else 0
+    api = "http://127.0.0.1:8640" if ON_RV else "http://%s:8640" % RV_TS
+    health = fetch_json(api + "/health", 4.0)
+    loaded = None
+    if pids and health and health.get("status") == "ok":
+        models = fetch_json(api + "/v1/models", 4.0)
+        name = ((models or {}).get("models") or [{}])[0].get("model", "") if models else ""
+        for key, (path, disp, _c) in LLM_MODELS_RV.items():
+            if path.lower() in name.lower():
+                loaded = key
+                break
+        if loaded is None and name:
+            loaded = "custom"
+    return {"running": bool(pids), "loaded": loaded, "healthy": bool(health and health.get("status") == "ok")}
+
+def _redmini_req(url, body=None):
+    req = urllib.request.Request(url,
+        data=json.dumps(body).encode() if body else None,
+        headers={"X-Token": "redmini-exit-toggle-2026", "Content-Type": "application/json"} if body else {})
+    with urllib.request.urlopen(req, timeout=8) as r:
+        return json.loads(r.read())
+
+def rv_redmini_state():
+    try:
+        d = _redmini_req("https://redmini.tailb6b666.ts.net/redmini-exit/api/state")
+        return {"id": "redmini", "name": "redmini WiFi bypass", "on": d.get("enabled", False),
+                "status": ("via redsv" if d.get("enabled") else "direct") if d.get("ts_ok") else "unreachable"}
+    except Exception as e:
+        return {"id": "redmini", "name": "redmini WiFi bypass", "on": False,
+                "status": "unreachable: %s" % str(e)[:80]}
+
+def rv_obsidian_state():
+    cmd = ("python3 -c \"import os,time;"
+           "p=os.path.expanduser('~/.config/obsidian-headless/sync/"
+           "d4dd8c8bba944e53a9a1f050a07e422d/sync.log');"
+           "print(int(time.time()-os.path.getmtime(p)))\"")
+    out, _ = wsl_pm2_cmd(cmd, 30)
+    try:
+        age = int(out.strip().splitlines()[-1])
+    except Exception:
+        return {"state": "UNKNOWN", "age_s": None}
+    if age <= 120:
+        return {"state": "SYNCED", "age_s": age}
+    if age <= 600:
+        return {"state": "STALE", "age_s": age}
+    return {"state": "STUCK", "age_s": age}
+
+_RV_CACHE = {"data": None, "at": 0.0}
+_RV_LOCK = threading.Lock()
+
+def rv_state_cached(max_age=10.0):
+    with _RV_LOCK:
+        if _RV_CACHE["data"] and time.time() - _RV_CACHE["at"] < max_age:
+            return _RV_CACHE["data"]
+    d = rv_state_collect()
+    with _RV_LOCK:
+        _RV_CACHE["data"] = d
+        _RV_CACHE["at"] = time.time()
+    return d
+
+# ═══════════════════════ comfy log tail ══════════════════════════════════
+COMFY_LOG_SSH_TARGET = "nothings@100.77.237.11"
+COMFY_LOG_PATH = "/mnt/e/comfy_port/ComfyUI/user/comfyui_8188.log"
+
+def comfy_tail_worker():
+    """redsv role: tail redrevival's comfy log over SSH every 3s (id_ed25519 key)."""
+    while True:
+        try:
+            out = subprocess.run(
+                ["setsid", "-w"] + SSH_RV + ["tail -n 400 %s" % COMFY_LOG_PATH],
+                capture_output=True, text=True, timeout=20)
+            if out.returncode == 0 and out.stdout.strip():
+                lines = [l.rstrip("\r") for l in out.stdout.splitlines() if l.strip()]
+                with S.lock:
+                    S.comfy_log = {"lines": lines[-200:], "detail": "live (3s SSH poll)"}
+            else:
+                with S.lock:
+                    S.comfy_log["detail"] = "ssh poll error: %s" % (out.stderr or "rc=%d" % out.returncode)[:120]
+        except Exception as e:
+            with S.lock:
+                S.comfy_log["detail"] = "poll error: %s" % str(e)[:120]
+        time.sleep(3)
+
+def comfy_log_payload():
+    if ON_RV:
+        try:
+            with open(r"E:\comfy_port\ComfyUI\user\comfyui_8188.log" if os.name == "nt"
+                      else "/mnt/e/comfy_port/ComfyUI/user/comfyui_8188.log",
+                      "r", encoding="utf-8", errors="replace") as f:
+                lines = [l.rstrip("\r\n") for l in f.readlines()[-200:]]
+            return {"up": bool(lines), "detail": "local file", "lines": lines}
+        except Exception as e:
+            return {"up": False, "detail": str(e)[:120], "lines": []}
+    with S.lock:
+        return {"up": bool(S.comfy_log["lines"]), "detail": S.comfy_log.get("detail", ""),
+                "lines": list(S.comfy_log["lines"])}
+
+# ═══════════════════════ peer fetch (HA) ═════════════════════════════════
+_LAST_PEER = {"data": None, "at": 0.0}
+_PEER_LOCK = threading.Lock()
+
+def peer_fetch_loop():
+    """Background: refresh peer /api/local every 20s. Failures are cached too
+    (with a shorter TTL) so /api/state never blocks on a dead peer."""
+    while True:
+        d = fetch_json(PEER_URL + "/api/local", 12.0) if PEER_URL else None
+        with _PEER_LOCK:
+            if d and not d.get("error"):
+                _LAST_PEER["data"] = d
+                _LAST_PEER["at"] = time.time()
+            elif _LAST_PEER.get("fail_at", 0) < time.time() - 20:
+                # record the failed attempt (keep last good data underneath)
+                _LAST_PEER["fail_at"] = time.time()
+                if _LAST_PEER["data"] is None:
+                    _LAST_PEER["data"] = {"error": "peer unreachable", "peer": PEER_URL}
+                elif not isinstance(_LAST_PEER["data"], dict) or not _LAST_PEER["data"].get("error"):
+                    pass  # keep serving last good peer data as stale
+        time.sleep(20)
+
+def peer_state():
+    """Pure cache read — never blocks. stale=last good data older than 60s."""
+    with _PEER_LOCK:
+        d = _LAST_PEER["data"]
+        age = round(time.time() - _LAST_PEER["at"], 0) if _LAST_PEER["at"] else None
+    out = dict(d) if isinstance(d, dict) else {"error": "peer never reached", "peer": PEER_URL}
+    out["stale"] = bool(age is None or age > 60)
+    out["age_s"] = age
+    return out
+
+# ═══════════════════════ toggles ═════════════════════════════════════════
+def _peer_post(path, payload, timeout=30):
+    req = urllib.request.Request(PEER_URL + path,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "X-Token": TOKEN})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read()), r.status
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode()), e.code
+        except Exception:
+            return {"error": "peer http %d" % e.code}, e.code
+    except Exception as e:
+        return {"error": str(e)[:150]}, 0
+
+def _peer_loopback_fallback(payload, timeout=35):
+    """Peer deck unreachable directly → SSH to peer, curl its loopback."""
+    if ROLE == "redsv":
+        script = ("curl -s -m 30 -X POST http://127.0.0.1:%d/api/toggle "
+                  "-H 'Content-Type: application/json' -H 'X-Token: %s' -d '%s'"
+                  % (8778, TOKEN, json.dumps(payload).replace("'", "'\\''")))
+        out, err = ssh_rv(script, timeout=timeout)
+    else:
+        script = "curl -s -m 30 -X POST http://127.0.0.1:%d/api/toggle -H 'Content-Type: application/json' -H 'X-Token: %s' -d \"%s\"" % (8768, TOKEN, json.dumps(payload).replace('"', '\\"'))
+        out, err = run(SSH_SV + [script], timeout=timeout)
+    try:
+        return json.loads(out.strip().splitlines()[-1])
+    except Exception:
+        return {"ok": False, "msg": ("peer fallback failed: %s %s" % (out[:100], err[:100])).strip()}
+
+# ── redsv native executors ────────────────────────────────────────────────
+def t_svpm2(ident, action, force):
+    verb = "start" if action == "on" else "stop"
+    out, err = run(["bash", "-lc", "export PATH=$HOME/.local/bin:$PATH; pm2 %s %s" % (verb, ident)], timeout=45)
+    lines = ((out or "") + (err or "")).strip().splitlines()
+    return {"ok": True, "msg": "pm2 %s %s: %s" % (verb, ident, lines[-1][:120] if lines else "?")}
+
+def t_svdocker(ident, action, force):
+    verb = "start" if action == "on" else "stop"
+    if action == "off" and ident == "comfyui-redsv":
+        st = sv_comfy()
+        if (st.get("running") or st.get("pending")) and not force:
+            return {"ok": False, "conflict": True, "msg": "redsv ComfyUI has jobs queued — confirm force"}
+    out, err = run(["bash", "-lc", "docker %s %s" % (verb, ident)], timeout=45)
+    txt = (out or err or "").strip()
+    return {"ok": True, "msg": "docker %s %s: %s" % (verb, ident, txt[:120] or "done")}
+
+def t_svcomfy(ident, action, force):
+    return t_svdocker("comfyui-redsv", action, force)
+
+# ── redrevival native executors (proven tmp-status) ──────────────────────
+def _ps(script, timeout=20):
+    return ps_cmd(script, timeout)
+
+def t_rvapp(ident, action, force):
+    pname = APPS_RV[ident][0]
+    if action == "on":
+        if not ON_RV:
+            return {"ok": False, "msg": "app start requires the redrevival deck instance (cutover)"}
+        exe = APPS_EXE.get(ident)
+        if not exe:
+            return {"ok": False, "msg": "no exe configured for " + ident}
+        if os.name != "nt":
+            return {"ok": False, "msg": "app start requires Windows-native deck (pythonw)"}
+        subprocess.Popen([exe], cwd=exe.rsplit("\\", 1)[0],
+                         creationflags=0x00000008 | 0x00000200)  # DETACHED|NEW_PG
+        return {"ok": True, "msg": "starting " + pname}
+    _ps("Get-Process -Name '%s' -ErrorAction SilentlyContinue | ForEach-Object { $_.CloseMainWindow() }" % pname, 15)
+    time.sleep(6)
+    out, _ = _ps("(Get-Process -Name '%s' -ErrorAction SilentlyContinue).Count" % pname)
+    if out.strip().isdigit() and int(out.strip()) > 0:
+        _ps("Stop-Process -Name '%s' -Force" % pname, 15)
+        return {"ok": True, "msg": pname + " force-killed"}
+    return {"ok": True, "msg": pname + " closed gracefully"}
+
+def t_rvsvc(ident, action, force):
+    sname = SERVICES_RV[ident][0]
+    verb = "Start-Service" if action == "on" else "Stop-Service -Force"
+    out, err = _ps("%s -Name '%s'; (Get-Service -Name '%s').Status" % (verb, sname, sname), 30)
+    return {"ok": True, "msg": "%s -> %s" % (sname, (out or err).strip()[:120])}
+
+def t_rvpm2(ident, action, force):
+    verb = "start" if action == "on" else "stop"
+    out, err = wsl_pm2_cmd("export PATH=/home/nothings/.local/bin:$PATH; pm2 %s %s" % (verb, ident), 45)
+    lines = ((out or "") + (err or "")).strip().splitlines()
+    return {"ok": True, "msg": "pm2 %s %s: %s" % (verb, ident, lines[-1][:120] if lines else "?")}
+
+def t_rvcomfy(ident, action, force):
+    if action == "on":
+        if not ON_RV:
+            return {"ok": False, "msg": "comfy start requires the redrevival deck instance (cutover)"}
+        q = rv_comfy_api("/queue")
+        if q is not None:
+            return {"ok": False, "msg": "ComfyUI already running"}
+        env = os.environ.copy()
+        env.update({"HF_HUB_CACHE": r"E:\comfy_port\HuggingFaceHub",
+                    "TORCH_HOME": r"E:\comfy_port\TorchHome",
+                    "PYTHONPYCACHEPREFIX": r"E:\comfy_port\pycache",
+                    "PATH": r"E:\comfy_port\MinGit\cmd;E:\comfy_port\python_standalone\Scripts"})
+        args = ["-s", r"E:\comfy_port\ComfyUI\main.py", "--listen", "0.0.0.0", "--port", "8188",
+                "--tls-keyfile", r"E:\comfy_port\ComfyUI\ssl\server.key",
+                "--tls-certfile", r"E:\comfy_port\ComfyUI\ssl\server.crt",
+                "--enable-cors-header", "*", "--use-pytorch-cross-attention", "--enable-assets"]
+        logf = open(r"E:\comfy_port\redrevival-status\comfy_start.log", "ab", buffering=0)
+        subprocess.Popen([r"E:\comfy_port\python_standalone\python.exe"] + args,
+                         cwd=r"E:\comfy_port\ComfyUI", env=env, stdout=logf, stderr=logf,
+                         creationflags=0x00000008 | 0x00000200)
+        return {"ok": True, "msg": "ComfyUI starting on :8188"}
+    q = rv_comfy_api("/queue")
+    if (q and (q.get("queue_running") or q.get("queue_pending"))) and not force:
+        return {"ok": False, "conflict": True, "msg": "jobs in queue — confirm to force stop"}
+    pids = rv_comfy_pids()
+    if not pids:
+        return {"ok": False, "msg": "ComfyUI not running"}
+    pidlist = ",".join(str(p) for p in pids)
+    _ps("Stop-Process -Id %s -Force" % pidlist, 15)
+    return {"ok": True, "msg": "ComfyUI stopped (pids %s)" % pidlist}
+
+def t_rvllm(ident, action, force):
+    if action == "off":
+        _ps("Stop-Process -Name 'llama-server' -Force -ErrorAction SilentlyContinue", 15)
+        return {"ok": True, "msg": "llama-server stopped (VRAM freed)"}
+    if ident not in LLM_MODELS_RV:
+        return {"ok": False, "msg": "unknown model: %s" % ident}
+    q = rv_comfy_api("/queue")
+    if q and (q.get("queue_running") or q.get("queue_pending")):
+        return {"ok": False, "msg": "ComfyUI has jobs running — wait or stop first"}
+    if not ON_RV:
+        return {"ok": False, "msg": "llm start requires the redrevival deck instance (cutover)"}
+    path, disp, ctx = LLM_MODELS_RV[ident]
+    args = [r"D:\ai\llama\llama-server.exe", "-m", path, "--port", "8640", "--host", "0.0.0.0",
+            "-ngl", "99", "-c", str(ctx), "--flash-attn", "on",
+            "-ctk", "q8_0", "-ctv", "q8_0", "--no-warmup", "--metrics"]
+    logf = open(r"D:\ai\llama\server.log", "ab", buffering=0)
+    subprocess.Popen(args, cwd=r"D:\ai\llama", stdout=logf, stderr=logf,
+                     creationflags=0x00000008 | 0x00000200)
+    return {"ok": True, "msg": "starting %s on :8640" % disp}
+
+def t_rvfree(ident, action, force):
+    """ComfyUI VRAM flush (guard: queue idle)."""
+    q = rv_comfy_api("/queue")
+    if q is not None and (q.get("queue_running") or q.get("queue_pending")):
+        return {"ok": False, "msg": "queue busy — refusing to flush mid-job"}
+    body = json.dumps({"unload_models": True, "free_memory": True}).encode()
+    req = urllib.request.Request("https://127.0.0.1:8188/free", data=body,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30, context=_insecure_ctx()) as r:
+            r.read()
+        return {"ok": True, "msg": "VRAM flushed"}
+    except Exception as e:
+        return {"ok": False, "msg": "flush failed: %s" % str(e)[:120]}
+
+def t_rvredmini(ident, action, force):
+    try:
+        d = _redmini_req("https://redmini.tailb6b666.ts.net/redmini-exit/api/toggle", {"action": action})
+        return {"ok": bool(d.get("ok")), "msg": d.get("msg") or d.get("error") or "done"}
+    except Exception as e:
+        return {"ok": False, "msg": str(e)[:120]}
+
+# kind → (host, fn)
+NATIVE_SV = {"svpm2": t_svpm2, "svdocker": t_svdocker, "svcomfy": t_svcomfy}
+NATIVE_RV = {"rvapp": t_rvapp, "rvsvc": t_rvsvc, "rvpm2": t_rvpm2,
+             "rvcomfy": t_rvcomfy, "rvllm": t_rvllm, "rvfree": t_rvfree,
+             "rvredmini": t_rvredmini}
+
+def do_toggle(payload):
+    kind = payload.get("kind", "")
+    action = payload.get("action", "on")
+    if action not in ("on", "off"):
+        return 400, {"error": "bad action"}
+    ident = payload.get("id", "")
+    force = bool(payload.get("force", False))
+    if kind in NATIVE_SV and ROLE == "redsv":
+        res = NATIVE_SV[kind](ident, action, force)
+    elif kind in NATIVE_RV and ROLE == "redrevival":
+        res = NATIVE_RV[kind](ident, action, force)
+    elif kind in NATIVE_SV or kind in NATIVE_RV:
+        # cross-host: peer deck first, SSH loopback fallback
+        res, code = _peer_post("/api/toggle", payload, timeout=40)
+        if code == 0 or (res.get("error") and "unreachable" in str(res.get("error"))):
+            res = _peer_loopback_fallback(payload)
+    else:
+        return 400, {"error": "unknown kind: %s" % kind}
+    return (409 if res.get("conflict") else 200), res
+
+# ═══════════════════════ aggregation ═════════════════════════════════════
+_LOCAL_CACHE = {"data": None, "at": 0.0}
+_LOCAL_LOCK = threading.Lock()
+
+def local_state_cached(max_age=20.0):
+    """Background-refreshed local snapshot; /api/state returns it instantly."""
+    if _LOCAL_CACHE["data"] and time.time() - _LOCAL_CACHE["at"] < max_age:
+        return _LOCAL_CACHE["data"]
+    d = collect_sv() if ROLE == "redsv" else rv_state_cached(0)
+    _LOCAL_CACHE["data"] = d
+    _LOCAL_CACHE["at"] = time.time()
+    return d
+
+def full_state():
+    now = time.time()
+    local = dict(local_state_cached())
+    local["ts"] = round(now, 1)
+    peer = peer_state()
+    with S.lock:
+        return {
+            "role": ROLE,
+            "now": now,
+            "self": {"host": ROLE, **local},
+            "peer": {"host": "redrevival" if ROLE == "redsv" else "redsv", **peer},
+            "comfy_log_detail": S.comfy_log.get("detail", ""),
+        }
+
+# ═══════════════════════ HTTP server ═════════════════════════════════════
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a, **k):
+        pass
+
+    def _send(self, obj, code=200, ctype="application/json"):
+        body = (json.dumps(obj).encode() if ctype == "application/json" else body_bytes[0])
+        self.send_response(code)
+        self.send_header("Content-Type", ctype + ("; charset=utf-8" if "html" in ctype or ctype == "text/html" else ""))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Token")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Token")
+        self.end_headers()
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        # strip /deck prefix when fronted by a path mapping
+        if path.startswith("/deck"):
+            path = path[len("/deck"):] or "/"
+        if path == "/api/state":
+            return self._send(full_state())
+        if path == "/api/local":
+            try:
+                d = local_state_cached()
+                return self._send({"host": ROLE, **d})
+            except Exception as e:
+                return self._send({"host": ROLE, "error": str(e)[:200]})
+        if path == "/api/comfy-log":
+            return self._send(comfy_log_payload())
+        if path in ("/", "/index.html"):
+            try:
+                with open(os.path.join(HERE, "index.html"), "rb") as f:
+                    global body_bytes
+                    body_bytes = [f.read()]
+                return self._send(None, 200, "text/html")
+            except FileNotFoundError:
+                return self._send({"error": "index.html missing"}, 404)
+        self._send({"error": "not found"}, 404)
+
+    def do_POST(self):
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/deck"):
+            path = path[len("/deck"):] or "/"
+        if self.headers.get("X-Token") != TOKEN:
+            return self._send({"error": "bad token"}, 403)
+        n = int(self.headers.get("Content-Length", 0))
+        raw = self.rfile.read(n).decode() if n else "{}"
+        try:
+            payload = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            return self._send({"error": "bad json"}, 400)
+        if path == "/api/toggle":
+            try:
+                code, res = do_toggle(payload)
+                return self._send(res, code)
+            except Exception as e:
+                return self._send({"error": str(e)[:200]}, 500)
+        if path == "/api/comfy-free":
+            if ROLE == "redrevival":
+                return self._send(t_rvfree("free", "on", False))
+            res, _c = _peer_post("/api/comfy-free", {}, timeout=40)
+            if _c == 0:
+                res = _peer_loopback_fallback({"kind": "rvfree", "action": "on", "path": "comfy-free"})
+            return self._send(res)
+        if path == "/api/refresh":
+            # invalidate caches so next /api/state collects fresh
+            with _RV_LOCK:
+                _RV_CACHE["data"] = None
+            with _LOCAL_LOCK:
+                _LOCAL_CACHE["at"] = 0.0
+            return self._send({"ok": True, "state": full_state()})
+        self._send({"error": "not found"}, 404)
+
+body_bytes = [b""]
+TS = socketserver.ThreadingMixIn
+class Server(TS, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+def main():
+    log("deck %s role=%s port=%d peer=%s" % ("→" , ROLE, PORT, PEER_URL or "NONE"))
+    ev = threading.Event()
+    threading.Thread(target=peer_fetch_loop, daemon=True).start()
+    if ROLE == "redsv":
+        # warm the local cache in background so /api/state is instant
+        def sv_loop():
+            while True:
+                try:
+                    local_state_cached(0)
+                except Exception as e:
+                    log("sv loop: %s" % e)
+                ev.wait(20.0)
+        threading.Thread(target=sv_loop, daemon=True).start()
+        threading.Thread(target=comfy_tail_worker, daemon=True).start()
+        for fn in (poll_zai, poll_tavily, poll_openai, poll_xai, poll_openrouter):
+            threading.Thread(target=fn, daemon=True, args=(ev,)).start()
+    else:
+        def rv_loop():
+            while True:
+                try:
+                    rv_state_cached(0)  # force refresh
+                except Exception as e:
+                    log("rv loop: %s" % e)
+                ev.wait(15.0)
+        threading.Thread(target=rv_loop, daemon=True).start()
+    Server(("0.0.0.0", PORT), Handler).serve_forever()
+
+if __name__ == "__main__":
+    main()

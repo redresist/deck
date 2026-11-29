@@ -1,0 +1,17 @@
+{
+  "name": "deck",
+  "cwd": "/home/nothings/deck",
+  "script": "server.py",
+  "interpreter": "python3",
+  "env": {
+    "PYTHONUNBUFFERED": "1"
+  },
+  "max_restarts": 5,
+  "autorestart": true,
+  "restart_delay": 5000,
+  "out_file": "/home/nothings/.pm2/logs/deck-out.log",
+  "error_file": "/home/nothings/.pm2/logs/deck-error.log",
+  "log_date_format": "YYYY-MM-DD HH:mm:ss",
+  "max_size": "10M",
+  "retain": 3
+}
