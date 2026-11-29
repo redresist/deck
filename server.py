@@ -1189,8 +1189,10 @@ def main():
                 ev.wait(20.0)
         threading.Thread(target=sv_loop, daemon=True).start()
         threading.Thread(target=comfy_tail_worker, daemon=True).start()
-        for fn in (poll_zai, poll_tavily, poll_openai, poll_xai, poll_openrouter):
+        for fn in (poll_zai, poll_tavily, poll_openai, poll_openrouter):
             threading.Thread(target=fn, daemon=True, args=(ev,)).start()
+        # poll_xai disabled 2026-11-29 (user: xAI API product removed — no quotas to poll).
+        # Retired & kept for re-enable: poll_xai, ollama, kilo, opengo (see ai-status history).
     else:
         def rv_loop():
             while True:

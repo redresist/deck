@@ -1,0 +1,6 @@
+{
+  "role": "redsv",
+  "port": 8768,
+  "token": "CHANGE-ME-deck-fleet-token",
+  "peer_url": "http://<peer-host>.tailb6b666.ts.net:<peer-port>"
+}

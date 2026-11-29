@@ -148,20 +148,20 @@ button.warn{background:var(--warn);border-color:var(--warn);color:#221a00}
 "use strict";
 /* ── origins & failover ─────────────────────────────────────────────── */
 const ORIGINS = [
+  "https://redsv.tailb6b666.ts.net/deck",
+  "https://redrevival.tailb6b666.ts.net/deck",
   "http://redsv.tailb6b666.ts.net:8768",
   "http://redrevival.tailb6b666.ts.net:8778",
 ];
 function currentOrigin(){ return location.origin; }
 function otherOrigins(){
   const cur = currentOrigin();
-  const list = ORIGINS.filter(o => o !== cur);
-  // also try serve-mapped variants of other origins
-  const extra = [];
-  for (const o of list){
-    if (o.includes("redsv")) extra.push("https://redsv.tailb6b666.ts.net/deck");
-    if (o.includes("redrevival")) extra.push("https://redrevival.tailb6b666.ts.net/deck");
+  const seen = new Set([cur]);
+  const out = [];
+  for (const o of ORIGINS){
+    if (!seen.has(o)){ seen.add(o); out.push(o); }
   }
-  return [...list, ...extra];
+  return out;
 }
 const TOKEN = "deck-fleet-2026";
 
@@ -377,11 +377,14 @@ function rowsToggle(items, kind, metaFn){
   }).join("");
 }
 
-/* quota card with sub-tabs */
+/* quota card with sub-tabs — xai/ollama/kilo/opengo retired (greyed, re-enableable) */
 let quotaTab = "zai";
-const QTABS = [["zai","Z.AI"],["openrouter","OpenRouter"],["openai","OpenAI"],["tavily","Tavily"],["xai","Grok"]];
+const QTABS = [["zai","Z.AI"],["openrouter","OpenRouter"],["openai","OpenAI"],["tavily","Tavily"]];
+const QTABS_RETIRED = [["xai","Grok"],["ollama","Ollama"],["kilo","Kilo"],["opengo","OpenCode"]];
 function quotaCard(q){
-  let tabs = QTABS.map(([id,lbl])=>`<button class="${id===quotaTab?"active":""}" onclick="quotaTab='${id}';render()">${lbl}</button>`).join("");
+  const tabBtn = ([id,lbl]) => `<button class="${id===quotaTab?"active":""}" onclick="quotaTab='${id}';render()">${lbl}</button>`;
+  const disBtn = ([id,lbl]) => `<button disabled title="provider retired — re-enable poller in server.py when needed" style="opacity:.35">${lbl}</button>`;
+  let tabs = QTABS.map(tabBtn).join("") + QTABS_RETIRED.map(disBtn).join("");
   const d = q[quotaTab]||{};
   let body;
   if (!d.up && d.status==="no_key") body = `<div class="err">no key in env</div>`;
