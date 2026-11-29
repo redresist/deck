@@ -1,0 +1,141 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Deck candidate A — monitor rail (Beszel-style)</title><style>
+:root{--bg:#0c0e12;--card:#151920;--line:#242a35;--t:#e6eaf2;--dim:#8a93a6;--dim2:#5a6375;--ac:#4f8cff;--on:#22c55e;--off:#3c4453;--warn:#eab308;--dgr:#ef4444}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:12.5px/1.45 system-ui,Segoe UI,sans-serif;padding:12px 14px 20px}
+a{color:var(--ac);text-decoration:none}
+.top{display:flex;gap:10px;align-items:center;margin-bottom:10px}
+.top h1{font-size:15px;margin:0}
+.top .sw a{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:2px 10px;font-size:11px}
+.top .sw a.cur{background:var(--ac);color:#fff;border-color:var(--ac)}
+.layout{display:grid;grid-template-columns:230px 1fr 300px;gap:12px}
+.col{display:flex;flex-direction:column;gap:12px;min-width:0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 12px}
+.card h2{font-size:10px;margin:0 0 8px;color:var(--dim);text-transform:uppercase;letter-spacing:.08em}
+.dot{width:8px;height:8px;border-radius:50%;display:inline-block}
+.dot.on{background:var(--on);box-shadow:0 0 5px var(--on)}.dot.off{background:var(--off)}.dot.warn{background:var(--warn)}.dot.busy{background:var(--ac);animation:p 1.2s infinite}
+@keyframes p{50%{opacity:.35}}
+.host{margin-bottom:12px}.host:last-child{margin-bottom:0}
+.host .hn{display:flex;align-items:center;gap:6px;font-weight:700;margin-bottom:6px}
+.host .hn .tag{margin-left:auto;font-size:9px;color:var(--dim2)}
+.g{margin:4px 0}.g .gl{display:flex;justify-content:space-between;font-size:10.5px;color:var(--dim)}
+.g .bar{height:4px;background:var(--off);border-radius:2px;margin-top:2px;overflow:hidden}
+.g .bar i{display:block;height:100%;border-radius:2px}
+.chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:6px}
+.chip{font-size:9.5px;padding:1px 7px;border-radius:8px;border:1px solid var(--line);color:var(--dim);display:flex;gap:4px;align-items:center}
+.kv{display:flex;justify-content:space-between;font-size:11px;padding:2.5px 0;color:var(--dim)}
+.kv b{color:var(--t);font-weight:600;font-variant-numeric:tabular-nums}
+.q{margin-bottom:11px}.q:last-child{margin-bottom:0}
+.q .qh{display:flex;justify-content:space-between;font-size:11.5px;font-weight:600}
+.q .qh span{color:var(--dim);font-weight:400;font-variant-numeric:tabular-nums}
+.q .bar{height:5px;background:var(--off);border-radius:3px;margin-top:3px;overflow:hidden}
+.q .bar i{display:block;height:100%}
+.q .sub{font-size:10px;color:var(--dim2);margin-top:2px}
+.svc{display:grid;grid-template-columns:1fr 1fr;gap:0 18px}
+.srow{display:flex;align-items:center;gap:7px;padding:4.5px 0;border-bottom:1px solid var(--line);font-size:12px}
+.srow .nm{font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.srow .mt{color:var(--dim2);font-size:10px;margin-left:auto;white-space:nowrap}
+.srow button{border:1px solid var(--line);background:transparent;color:var(--dim);border-radius:6px;font-size:9.5px;padding:1px 8px;cursor:pointer}
+.notebar{display:flex;gap:14px;align-items:center;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:8px 14px;margin-top:12px;font-size:11.5px}
+.notebar .ni{display:flex;gap:6px;align-items:center;color:var(--dim)}
+.notebar .ni b{color:var(--t)}
+.spark{margin-left:auto}
+</style></head><body>
+<div class="top"><h1>☰ Deck</h1><span style="color:var(--dim);font-size:11px">candidate A — monitor rail · left status / right quotas / bottom notes</span>
+<span class="sw" style="margin-left:auto"><a class="cur" href="a.html">A rail</a><a href="b.html">B glance</a><a href="c.html">C dense</a></span></div>
+<div class="layout">
+<!-- LEFT: status rail -->
+<div class="col">
+  <div class="card"><h2>Hosts</h2>
+    <div class="host"><div class="hn"><span class="dot on"></span>redsv <span class="tag">up 19h</span></div>
+      <div class="g"><div class="gl"><span>CPU</span><span>7%</span></div><div class="bar"><i style="width:7%;background:var(--on)"></i></div></div>
+      <div class="g"><div class="gl"><span>RAM</span><span>11.6 / 15.6 GB</span></div><div class="bar"><i style="width:74%;background:var(--warn)"></i></div></div>
+      <div class="g"><div class="gl"><span>disk /mnt/i</span><span>90%</span></div><div class="bar"><i style="width:90%;background:var(--dgr)"></i></div></div>
+      <div class="chips"><span class="chip"><span class="dot on"></span>llama</span><span class="chip"><span class="dot on"></span>hindsight</span><span class="chip"><span class="dot on"></span>ST</span><span class="chip"><span class="dot on"></span>transl</span><span class="chip"><span class="dot off"></span>comfy</span></div>
+    </div>
+    <div class="host"><div class="hn"><span class="dot on"></span>redrevival <span class="tag">up 18h</span></div>
+      <div class="g"><div class="gl"><span>RAM</span><span>28.1 / 31.7 GB</span></div><div class="bar"><i style="width:89%;background:var(--dgr)"></i></div></div>
+      <div class="g"><div class="gl"><span>comfy VRAM</span><span>15.5 / 17.1 GB</span></div><div class="bar"><i style="width:91%;background:var(--dgr)"></i></div></div>
+      <div class="chips"><span class="chip"><span class="dot busy"></span>comfy WORKING 1</span><span class="chip"><span class="dot on"></span>3 svc</span><span class="chip"><span class="dot off"></span>llm</span><span class="chip"><span class="dot on"></span>obsync</span></div>
+    </div>
+  </div>
+  <div class="card"><h2>Llama :1238</h2>
+    <div class="kv"><span>model</span><b>Qwythos-9B MTP</b></div>
+    <div class="kv"><span>ctx</span><b>20,480 · 4 slots</b></div>
+    <div class="kv"><span>tok/s</span><b>0.0 idle</b></div>
+    <div class="kv"><span>VRAM</span><b>9.5 / 11 GB</b></div>
+  </div>
+  <div class="card"><h2>Probes</h2>
+    <div class="kv"><span>SillyTavern :8000</span><b><span class="dot on"></span></b></div>
+    <div class="kv"><span>translate :1239</span><b><span class="dot on"></span></b></div>
+    <div class="kv"><span>redmini exit</span><b style="color:var(--dgr)">502</b></div>
+  </div>
+</div>
+<!-- CENTER: services -->
+<div class="col">
+  <div class="card"><h2>Services — redsv · pm2 (13) & docker (8)</h2>
+    <div class="svc">
+      <div>
+        <div class="srow"><span class="dot on"></span><span class="nm">ai-status</span><span class="mt">↻0</span><button>stop</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">llama-chat</span><span class="mt">↻0</span><button>stop</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">sillytavern</span><span class="mt">↻1</span><button>stop</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">lora-wiki</span><span class="mt">↻0</span><button>stop</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">obsidian-sync</span><span class="mt">↻36</span><button>stop</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">deck</span><span class="mt">↻0</span><button>stop</button></div>
+      </div>
+      <div>
+        <div class="srow"><span class="dot on"></span><span class="nm">docker ai-nginx</span><span class="mt">:443</span><button>stop</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">docker hindsight</span><span class="mt">:8888</span><button>stop</button></div>
+        <div class="srow"><span class="dot off"></span><span class="nm">docker comfyui-redsv</span><span class="mt">:8188</span><button>start</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">docker vaultwarden…</span><span class="mt">7 total</span><button>···</button></div>
+      </div>
+    </div>
+  </div>
+  <div class="card"><h2>Services — redrevival · apps / win-svc / wsl-pm2</h2>
+    <div class="svc">
+      <div>
+        <div class="srow"><span class="dot warn"></span><span class="nm">ComfyUI :8188</span><span class="mt">WORKING · q1</span><button>stop</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">svc Splashtop</span><span class="mt">Running</span><button>stop</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">svc ChromeRD</span><span class="mt">Running</span><button>stop</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">svc Apollo</span><span class="mt">Running</span><button>stop</button></div>
+      </div>
+      <div>
+        <div class="srow"><span class="dot on"></span><span class="nm">pm2 redgoon-chat</span><span class="mt">↻0</span><button>stop</button></div>
+        <div class="srow"><span class="dot on"></span><span class="nm">pm2 comfyui-ultimate</span><span class="mt">↻0</span><button>stop</button></div>
+        <div class="srow"><span class="dot off"></span><span class="nm">LLM Cydonia :8640</span><span class="mt">stopped</span><button>pick</button></div>
+        <div class="srow"><span class="dot off"></span><span class="nm">redmini bypass</span><span class="mt">unreach</span><button>on</button></div>
+      </div>
+    </div>
+  </div>
+  <div class="card"><h2>Comfy log — live tail</h2>
+    <div style="background:#0a0c10;border:1px solid var(--line);border-radius:8px;padding:6px 9px;height:110px;overflow-y:auto;font:10.5px/1.5 ui-monospace,Consolas,monospace;color:#9fd6a0;white-space:pre-wrap">Prompt executed in 12.4s
+Allocated VRAM: 15.1 GB
+→ queued: img2img batch 4/9
+Sampling 30 steps ... 62%</div>
+  </div>
+</div>
+<!-- RIGHT: quotas -->
+<div class="col">
+  <div class="card"><h2>Quotas</h2>
+    <div class="q"><div class="qh">Z.AI <span>18%</span></div><div class="bar"><i style="width:18%;background:var(--on)"></i></div><div class="sub">GLM pro · 5h window · weekly 46%</div></div>
+    <div class="q"><div class="qh">OpenRouter <span>$0.25 today</span></div><div class="bar"><i style="width:12%;background:var(--on)"></i></div><div class="sub">$8.21 total · unlimited</div></div>
+    <div class="q"><div class="qh">Tavily <span>26 credits</span></div><div class="bar"><i style="width:9%;background:var(--on)"></i></div><div class="sub">Researcher · 1000/mo</div></div>
+    <div class="q"><div class="qh">OpenAI <span>$0.00</span></div><div class="bar"><i style="width:2%;background:var(--on)"></i></div><div class="sub">30d · 0 requests</div></div>
+    <div class="q" style="opacity:.35"><div class="qh">Grok</div><div class="sub">retired — re-enable in server.py</div></div>
+    <div class="q" style="opacity:.35"><div class="qh">Ollama / Kilo / OpenCode</div><div class="sub">retired</div></div>
+  </div>
+  <div class="card"><h2>Activity</h2>
+    <div class="kv"><span>hindsight</span><b>idle · since start</b></div>
+    <div class="kv"><span>llama last inf</span><b>41m ago</b></div>
+    <div class="kv"><span>comfy job</span><b style="color:var(--ac)">running 4/9</b></div>
+    <div class="kv"><span>obs sync</span><b>12s ago</b></div>
+  </div>
+</div>
+</div>
+<div class="notebar">
+  <span class="ni"><span class="dot warn"></span><b>/mnt/i 90%</b> — 98GB free of 932</span>
+  <span class="ni"><span class="dot busy"></span><b>comfy render</b> batch 4/9 · VRAM 15.5/17.1</span>
+  <span class="ni"><span class="dot off"></span><b>redmini exit 502</b> — service down</span>
+  <span class="ni"><span class="dot on"></span><b>deck v0.1</b> pre-review</span>
+  <svg class="spark" width="90" height="22" viewBox="0 0 90 22"><polyline points="0,16 10,14 20,17 30,10 40,12 50,8 60,11 70,6 80,9 90,5" fill="none" stroke="#4f8cff" stroke-width="1.5"/></svg>
+</div>
+</body></html>

@@ -41,6 +41,9 @@ PORT = int(os.environ.get("DECK_PORT") or CFG.get("port") or (8768 if ROLE == "r
 TOKEN = os.environ.get("DECK_TOKEN") or CFG.get("token") or "deck-fleet-2026"
 PEER_URL = (os.environ.get("DECK_PEER_URL") or CFG.get("peer_url") or "").rstrip("/")
 ENV_PATH = "/home/nothings/.hermes/.env"
+# Tavily paygo billing rate (USD per credit) — used to show paid usage in dollars.
+# Tavily publishes $8 / 1000 credits; override in config.json: "tavily_paygo_rate_usd"
+TAVILY_PAYGO_RATE = float(CFG.get("tavily_paygo_rate_usd", 0.008))
 
 SV_TS = "redsv.tailb6b666.ts.net"          # redsv tailscale name
 RV_TS = "redrevival.tailb6b666.ts.net"     # redrevival tailscale name
@@ -268,6 +271,7 @@ def poll_tavily(ev):
                 kd = data.get("key", {}) or {}
                 ad = data.get("account", {}) or {}
                 with S.lock:
+                    paygo = _i(ad.get("paygo_usage"))
                     S.quotas["tavily"] = {
                         "up": True,
                         "key_usage": _i(kd.get("usage")), "key_limit": _i(kd.get("limit")),
@@ -275,7 +279,8 @@ def poll_tavily(ev):
                         "extract": _i(kd.get("extract_usage")), "map": _i(kd.get("map_usage")),
                         "plan": ad.get("current_plan", "") or "",
                         "plan_usage": _i(ad.get("plan_usage")), "plan_limit": _i(ad.get("plan_limit")),
-                        "paygo_usage": _i(ad.get("paygo_usage")), "paygo_limit": _i(ad.get("paygo_limit")),
+                        "paygo_usage": paygo, "paygo_limit": _i(ad.get("paygo_limit")),
+                        "paygo_usd": round(paygo * TAVILY_PAYGO_RATE, 2),
                         "ts": time.time()}
         except Exception as e:
             qerr("tavily", e)
@@ -447,6 +452,8 @@ def sv_llama():
         if props.get("n_parallel"):
             d["slots"] = int(props["n_parallel"])
     slots = fetch_json(H + "/slots", 2.0) or []
+    n_slots = len(slots)
+    d["slots"] = n_slots
     busy = [s for s in slots if s.get("is_processing")]
     d["slots_busy"] = len(busy)
     d["active"] = bool(busy)
@@ -581,6 +588,137 @@ def sv_comfy():
         return {"on": True, "state": "RUNNING", "running": 0, "pending": 0, "note": "queue probe failed"}
     return {"on": False, "state": "STOPPED", "running": 0, "pending": 0}
 
+def sv_reach():
+    """Latency probes for REACHABILITY card (redsv-side). ms or None=timeout."""
+    out = []
+    def probe(name, tag, url, timeout=3.0):
+        t0 = time.time()
+        ok = fetch(url, timeout) is not None
+        out.append({"name": name, "host": tag, "ok": ok,
+                    "ms": int((time.time() - t0) * 1000) if ok else None})
+    probe("llama :1238", "sv", "http://127.0.0.1:1238/health")
+    probe("hindsight :8888", "sv", "http://127.0.0.1:8888/metrics")
+    probe("SillyTavern :8000", "sv", "http://127.0.0.1:8000/")
+    probe("translate :1239", "sv", "http://127.0.0.1:1239/health")
+    probe("deck self", "sv", "http://127.0.0.1:%d/api/local" % PORT)
+    rc, _ = run(["bash", "-lc", "docker ps -q 2>/dev/null | head -1"], timeout=8)
+    out.append({"name": "docker daemon", "host": "sv", "ok": bool(rc.strip()), "ms": None})
+    probe("vaultwarden /vault", "pi", "https://redpi.tailb6b666.ts.net/vault/", 5.0)
+    probe("redpi proxy :8766", "pi", "http://redpi.tailb6b666.ts.net:8766/", 5.0)
+    return out
+
+SSH_PI = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+          "-o", "ConnectTimeout=6", "-i", os.path.expanduser("~/.ssh/id_ed25519"),
+          "nothings@100.97.146.8"]
+_PI_CACHE = {"data": None, "at": 0.0}
+_PI_LOCK = threading.Lock()
+
+def pi_stats(max_age=60.0):
+    """redpi: uptime/load/ram/disk + pm2 list (vault host). Cached 60s."""
+    with _PI_LOCK:
+        if _PI_CACHE["data"] and time.time() - _PI_CACHE["at"] < max_age:
+            return _PI_CACHE["data"]
+    out, err = run(SSH_PI + [
+        "echo U=$(( $(cut -d' ' -f1 /proc/uptime | cut -d. -f1) / 3600 ))h; "
+        "cut -d' ' -f1-3 /proc/loadavg; "
+        "free -m | awk 'NR==2{printf \"RAMMB %s %s\\n\", $3, $2}'; "
+        "df -h / | tail -1 | awk '{printf \"DISKPCT %s\\n\", $5}'; "
+        "export PATH=$PATH:/usr/local/bin:/usr/bin; pm2 jlist 2>/dev/null | "
+        "python3 -c 'import json,sys; d=json.load(sys.stdin); "
+        "print(\"PM2 \" + \",\".join(p[\"name\"]+\":\"+p[\"pm2_env\"][\"status\"] for p in d))' 2>/dev/null || true"
+    ], timeout=20)
+    d = {"up": False, "uptime": None, "load": None, "ram": None, "disk_pct": None, "pm2": []}
+    for line in (out or "").splitlines():
+        line = line.strip()
+        if line.startswith("U="):
+            d["up"] = True; d["uptime"] = line[2:]
+        elif line.startswith("RAMMB"):
+            _, used, tot = line.split()
+            d["ram"] = {"used_gb": round(int(used) / 1024, 1), "total_gb": round(int(tot) / 1024, 1),
+                        "pct": int(int(used) / max(1, int(tot)) * 100)}
+        elif line.startswith("DISKPCT"):
+            try: d["disk_pct"] = int(line.split()[1].rstrip("%"))
+            except Exception: pass
+        elif line.startswith("PM2 "):
+            for item in line[4:].split(","):
+                if ":" in item:
+                    n, s = item.rsplit(":", 1)
+                    d["pm2"].append({"id": n, "name": n, "on": s == "online", "status": s, "restarts": None})
+        elif line and d["load"] is None and " " in line:
+            d["load"] = line.split()[0]
+    d["vault_ok"] = fetch("https://redpi.tailb6b666.ts.net/vault/", 5.0) is not None
+    if d["up"]:
+        with _PI_LOCK:
+            _PI_CACHE["data"] = d; _PI_CACHE["at"] = time.time()
+    return d
+
+def typhoon_state():
+    """Typhoon-translate :1240 (Thai translation llama on redsv GPU).
+    GPU memory via /proc/<pid> (process runs with -ngl 0 → partial offload, VRAM shown via nvidia-smi pid map)."""
+    d = {"name": "Typhoon Translate", "port": 1240, "host": "sv"}
+    out, err = run(["bash", "-lc",
+                    "export PATH=$HOME/.local/bin:$PATH; "
+                    "pm2 jlist 2>/dev/null | python3 -c "
+                    "\"import json,sys; d=json.load(sys.stdin); "
+                    "print(next((p['pm2_env']['status'] for p in d if p['name']=='typhoon-translate'),'stopped'))\""], timeout=20)
+    st = (out or "").strip().splitlines()
+    d["pm2_status"] = st[-1] if st else "unknown"
+    d["on"] = d["pm2_status"] == "online"
+    # api health
+    d["api_ok"] = fetch_json("http://127.0.0.1:1240/health", 2.0) is not None
+    # vram usage: find pid by cmdline, read from nvidia-smi
+    pid_out, _ = run(["bash", "-lc", "pgrep -f 'typhoon-translate' | head -1"], timeout=8)
+    pid = pid_out.strip()
+    d["pid"] = int(pid) if pid.isdigit() else None
+    if pid.isdigit():
+        smi, _ = run(["nvidia-smi", "--query-compute-apps=pid,used_memory",
+                      "--format=csv,noheader,nounits"], timeout=8)
+        for line in smi.splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) == 2 and parts[0] == pid:
+                try: d["vram_mb"] = int(parts[1])
+                except ValueError: pass
+                break
+    # tokens/s from metrics when serving
+    m = fetch("http://127.0.0.1:1240/metrics", 1.5)
+    if m:
+        mv = parse_prom(m, "llamacpp:predicted_tokens_seconds", "llamacpp:requests_processing")
+        d["tps"] = round(mv.get("llamacpp:predicted_tokens_seconds", 0.0), 1)
+        d["busy"] = mv.get("llamacpp:requests_processing", 0) > 0
+    return d
+
+def rv_disks():
+    """redrevival drive E: (comfy/models). Only E: per user."""
+    r = ps_json("Get-PSDrive E | Select-Object @{n='u';e={[int]($_.Used/1GB)}}, @{n='f';e={[int]($_.Free/1GB)}}", 20)
+    if isinstance(r, dict) and "u" in r:
+        u, f = int(r["u"]), int(r["f"])
+        tot = u + f
+        return {"E": {"used_gb": u, "total_gb": tot,
+                      "pct": int(u / max(1, tot) * 100), "label": "E: (comfy/models)"}}
+    return {}
+
+def rv_reach():
+    """Latency probes (redrevival-side)."""
+    out = []
+    def probe(name, tag, url, timeout=4.0):
+        t0 = time.time()
+        ok = fetch(url, timeout) is not None
+        out.append({"name": name, "host": tag, "ok": ok,
+                    "ms": int((time.time() - t0) * 1000) if ok else None})
+    q = rv_comfy_api("/queue", 5)
+    out.append({"name": "ComfyUI :8188", "host": "rv", "ok": q is not None,
+                "ms": int((time.time() - t0) * 1000) if False else None})
+    probe("LLM :8640", "rv", "http://127.0.0.1:8640/health", 3.0)
+    probe("vl api :8765", "rv", "http://127.0.0.1:8765/v1/models", 4.0)
+    try:
+        t0 = time.time()
+        _redmini_req("https://redmini.tailb6b666.ts.net/redmini-exit/api/state")
+        out.append({"name": "redmini exit", "host": "rv", "ok": True,
+                    "ms": int((time.time() - t0) * 1000)})
+    except Exception:
+        out.append({"name": "redmini exit", "host": "rv", "ok": False, "ms": None})
+    return out
+
 def collect_sv():
     return {
         "pm2": sv_pm2(),
@@ -592,6 +730,10 @@ def collect_sv():
         "translate": sv_probe(1239, "/health"),
         "comfy": sv_comfy(),
         "quotas": dict(S.quotas),
+        "reach": sv_reach(),
+        "redpi": pi_stats(),
+        "typhoon": typhoon_state(),
+        "modes": mode_state(),
         "ts": time.time(),
     }
 
@@ -647,6 +789,7 @@ def rv_state_collect():
     if r:
         d["ram"] = {"total_gb": round(int(r["TotalVisibleMemorySize"]) / 1048576, 1),
                     "free_gb": round(int(r["FreePhysicalMemory"]) / 1048576, 1)}
+    d["disks"] = rv_disks()
     # apps
     apps = []
     for key, (pname, disp) in APPS_RV.items():
@@ -691,6 +834,7 @@ def rv_state_collect():
     # vl api :8765
     vl = fetch_json("http://127.0.0.1:8765/v1/models", 5.0)
     d["vl_api"] = {"on": bool(vl and vl.get("data")), "models": len((vl or {}).get("data", []) or [])}
+    d["reach"] = rv_reach()
     return d
 
 _tls_ctx = ssl.create_default_context()
@@ -740,6 +884,37 @@ LLM_MODELS_RV = {
     "cydonia": ("Cydonia-24B-v4.3-IQ3_M.gguf", "Cydonia 24B v4.3 (RP)", 24576),
     "qwen38": ("Huihui-Qwen3.8-27B-abliterated-UD-IQ3_S.gguf", "Qwen3.8 27B abliterated (agent)", 16384),
 }
+
+# Alternative modes (ported from redrevival Control M1/M2/M3 + local LLM swaps).
+# Each mode = named preset with the exact toggle sequence; executed via deck's
+# existing toggle kinds so both hosts can trigger them.
+MODES = {
+    "m1": {
+        "label": "M1 · OpenRouter Cydonia",
+        "desc": "Chat via OpenRouter (cloud), images on redrevival ComfyUI. Default. No local VRAM for chat.",
+        "steps": [],
+    },
+    "m2": {
+        "label": "M2 · Local Cydonia + redsv SDXL",
+        "desc": "Cydonia 24B loads on redrevival :8640 (local chat), images move to redsv ComfyUI.",
+        "steps": [{"kind": "rvllm", "id": "cydonia", "action": "on"}],
+    },
+    "m3": {
+        "label": "M3 · Rocinante on redsv",
+        "desc": "Rocinante 16B replaces Qwythos on redsv :1238 (chat on redsv GPU), images stay on redrevival.",
+        "steps": [{"kind": "swap-rocinante", "id": "llama", "action": "on"}],
+    },
+}
+
+def mode_state():
+    """Best-effort detection of the active mode."""
+    l = sv_llama()
+    rl = rv_llm_state()
+    if rl.get("running"):
+        return {"active": "m2", "detail": "Cydonia on redrevival :8640"}
+    if l.get("up") and l.get("model") and "ocinante" in l.get("model", ""):
+        return {"active": "m3", "detail": "Rocinante on redsv :1238"}
+    return {"active": "m1", "detail": "OpenRouter chat · Qwythos on redsv"}
 
 def rv_llm_state():
     out, _ = ps_cmd("(Get-Process -Name 'llama-server' -ErrorAction SilentlyContinue).Count", 20)
@@ -1033,11 +1208,38 @@ def t_rvredmini(ident, action, force):
     except Exception as e:
         return {"ok": False, "msg": str(e)[:120]}
 
+def t_rvresurrect(ident, action, force):
+    """pm2 resurrect on redrevival (native wsl / interop)."""
+    out, err = wsl_pm2_cmd("export PATH=/home/nothings/.local/bin:$PATH; pm2 resurrect", 60)
+    txt = ((out or "") + (err or "")).strip().splitlines()
+    return {"ok": True, "msg": "pm2 resurrect: %s" % (txt[-1][:120] if txt else "done")}
+
+def t_rocinante(ident, action, force):
+    """M3: swap redsv :1238 between Qwythos and Rocinante via pm2 llama-chat.
+    PM2 app llama-chat runs Qwythos; Rocinante mode = stop llama-chat, start
+    llama-chat with Rocinante args is NOT pm2-managed — so we only support
+    stop (return to M1-compatible state) and report honestly."""
+    if action == "on":
+        return {"ok": False, "msg": "Rocinante swap: start it on redsv manually (llama.cpp with Rocinante gguf) — deck toggles llama-chat off first"}
+    return t_svpm2("llama-chat", "off", force)
+
+def t_svresurrect(ident, action, force):
+    """pm2 resurrect on the host that owns this kind (redsv native / rv or pi over ssh)."""
+    if ROLE == "redsv":
+        out, err = run(["bash", "-lc", "export PATH=$HOME/.local/bin:$PATH; pm2 resurrect"], timeout=60)
+    elif ident == "pi":
+        out, err = run(SSH_PI + ["bash -lc 'export PATH=$PATH:/usr/local/bin:/usr/bin; pm2 resurrect'"], timeout=60)
+    else:  # redrevival via its deck peer or ssh
+        out, err = run(SSH_RV + ["bash -lc 'export PATH=/home/nothings/.local/bin:$PATH; pm2 resurrect'"], timeout=60)
+    txt = ((out or "") + (err or "")).strip().splitlines()
+    return {"ok": True, "msg": "pm2 resurrect: %s" % (txt[-1][:120] if txt else "done")}
+
 # kind → (host, fn)
-NATIVE_SV = {"svpm2": t_svpm2, "svdocker": t_svdocker, "svcomfy": t_svcomfy}
+NATIVE_SV = {"svpm2": t_svpm2, "svdocker": t_svdocker, "svcomfy": t_svcomfy,
+             "swap-rocinante": t_rocinante, "svresurrect": t_svresurrect}
 NATIVE_RV = {"rvapp": t_rvapp, "rvsvc": t_rvsvc, "rvpm2": t_rvpm2,
              "rvcomfy": t_rvcomfy, "rvllm": t_rvllm, "rvfree": t_rvfree,
-             "rvredmini": t_rvredmini}
+             "rvredmini": t_rvredmini, "rvresurrect": t_rvresurrect}
 
 def do_toggle(payload):
     kind = payload.get("kind", "")
@@ -1110,6 +1312,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        global body_bytes
         path = self.path.split("?", 1)[0]
         # strip /deck prefix when fronted by a path mapping
         if path.startswith("/deck"):
@@ -1127,11 +1330,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             try:
                 with open(os.path.join(HERE, "index.html"), "rb") as f:
-                    global body_bytes
                     body_bytes = [f.read()]
                 return self._send(None, 200, "text/html")
             except FileNotFoundError:
                 return self._send({"error": "index.html missing"}, 404)
+        # dev-only: serve mockups/ layout candidates (no traversal)
+        if path.startswith("/mockups/"):
+            base = os.path.join(HERE, "mockups")
+            fn = os.path.normpath(os.path.join(base, path[len("/mockups/"):]))
+            if fn.startswith(base) and os.path.isfile(fn):
+                with open(fn, "rb") as f:
+                    body_bytes = [f.read()]
+                return self._send(None, 200, "text/html")
+            return self._send({"error": "not found"}, 404)
         self._send({"error": "not found"}, 404)
 
     def do_POST(self):
