@@ -42,6 +42,10 @@ a{color:var(--ac);text-decoration:none}
 @keyframes pulse{50%{opacity:.35}}
 @media (prefers-reduced-motion: reduce){*{animation:none!important;transition:none!important}}
 .gear{border:none;background:transparent;color:var(--dim2);cursor:pointer;font-size:12px;padding:0 3px;opacity:.6;display:inline-flex;align-items:center}
+.gear.refresh-btn:hover{opacity:1;color:var(--ac)}
+.gear.refresh-btn.spin svg{animation:spin 1s linear infinite}
+.gear.refresh-btn.spin{opacity:1;pointer-events:none}
+@keyframes spin{to{transform:rotate(360deg)}}
 .gear:hover{opacity:1;color:var(--ac)}
 .gear.has{opacity:1;color:var(--ac)}
 .gear svg{width:13px;height:13px}
@@ -170,7 +174,7 @@ svg.ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;str
 <div class="col">
   <div class="card" id="c-quotas" data-card="quotas">
     <h2><span class="cap">AI Quotas</span><span class="hosttag sv"><span class="hdot sv"></span>RedSV</span>
-      <span class="hg"><button class="gear" onclick="toggleOpts('quotas',this)"><svg class="ic"><use href="#i-gear"/></svg></button></span></h2>
+      <span class="hg"><button class="gear" onclick="toggleOpts('quotas',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh quotas" onclick="refreshCard('quotas',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div class="cardopts" id="opts-quotas">
       <label><input type="checkbox" checked onchange="itemVis('quotas','zai',this.checked)"> Z.AI</label>
       <label><input type="checkbox" checked onchange="itemVis('quotas','openrouter',this.checked)"> OpenRouter</label>
@@ -183,7 +187,7 @@ svg.ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;str
   <div class="card" id="c-comfy" data-card="comfy">
     <h2><span class="cap">ComfyUI</span><span class="hosttag rv"><span class="hdot rv"></span>:8188 · RedRevival</span>
       <span class="hg" style="align-items:center"><span id="comfy-badge">…</span>
-      <button class="gear" onclick="toggleOpts('comfy',this)"><svg class="ic"><use href="#i-gear"/></svg></button></span></h2>
+      <button class="gear" onclick="toggleOpts('comfy',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh comfy" onclick="refreshCard('comfy',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div class="cardopts" id="opts-comfy">
       <label><input type="checkbox" checked onchange="itemVis('comfy','q',this.checked)"> queue</label>
       <label><input type="checkbox" checked onchange="itemVis('comfy','vram',this.checked)"> vram/disk</label>
@@ -195,7 +199,7 @@ svg.ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;str
 <div class="col">
   <div class="card" id="c-llm" data-card="llm">
     <h2><span class="cap">Local LLM</span><span class="hosttag sv"><span class="hdot sv"></span>:1238 · RedSV</span>
-      <span class="hg"><button class="gear" onclick="toggleOpts('llm',this)"><svg class="ic"><use href="#i-gear"/></svg></button></span></h2>
+      <span class="hg"><button class="gear" onclick="toggleOpts('llm',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh llm" onclick="refreshCard('llm',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div class="cardopts" id="opts-llm">
       <label><input type="checkbox" checked onchange="itemVis('llm','model',this.checked)"> model</label>
       <label><input type="checkbox" checked onchange="itemVis('llm','perf',this.checked)"> perf</label>
@@ -205,7 +209,7 @@ svg.ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;str
   </div>
   <div class="card" id="c-hind" data-card="hind">
     <h2><span class="cap">Hindsight</span><span class="hosttag sv"><span class="hdot sv"></span>:8888 · RedSV</span>
-      <span class="hg"><button class="gear" onclick="toggleOpts('hind',this)"><svg class="ic"><use href="#i-gear"/></svg></button></span></h2>
+      <span class="hg"><button class="gear" onclick="toggleOpts('hind',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh hind" onclick="refreshCard('hind',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div class="cardopts" id="opts-hind">
       <label><input type="checkbox" checked onchange="itemVis('hind','act',this.checked)"> activity</label>
       <label><input type="checkbox" checked onchange="itemVis('hind','sys',this.checked)"> system</label>
@@ -214,20 +218,20 @@ svg.ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;str
   </div>
   <div class="card" id="c-vault" data-card="vault">
     <h2><span class="cap">Vaultwarden</span><span class="hosttag pi"><span class="hdot pi"></span>redpi · :443/vault</span>
-      <span class="hg"><button class="gear" onclick="toggleOpts('vault',this)"><svg class="ic"><use href="#i-gear"/></svg></button></span></h2>
+      <span class="hg"><button class="gear" onclick="toggleOpts('vault',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh vault" onclick="refreshCard('vault',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div id="vault-body"><div class="skel"></div><div class="skel"></div></div>
   </div>
   <div class="card" id="c-typhoon" data-card="typhoon">
     <h2><span class="cap">Typhoon Translate</span><span class="hosttag sv"><span class="hdot sv"></span>:1240 · RedSV</span>
       <span class="hg"><span id="typhoon-badge"></span>
-      <button class="gear" onclick="toggleOpts('typhoon',this)"><svg class="ic"><use href="#i-gear"/></svg></button></span></h2>
+      <button class="gear" onclick="toggleOpts('typhoon',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh typhoon" onclick="refreshCard('typhoon',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div id="typhoon-body"><div class="skel"></div><div class="skel"></div></div>
   </div>
 </div>
 <div class="col">
   <div class="card" id="c-hosts" data-card="hosts">
     <h2><span class="cap">Hosts</span>
-      <span class="hg"><button class="gear" onclick="toggleOpts('hosts',this)"><svg class="ic"><use href="#i-gear"/></svg></button></span></h2>
+      <span class="hg"><button class="gear" onclick="toggleOpts('hosts',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh hosts" onclick="refreshCard('hosts',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div class="cardopts" id="opts-hosts">
       <label><input type="checkbox" checked onchange="itemVis('hosts','sv',this.checked)"> redsv</label>
       <label><input type="checkbox" checked onchange="itemVis('hosts','rv',this.checked)"> redrevival</label>
@@ -238,7 +242,7 @@ svg.ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;str
   </div>
   <div class="card" id="c-ts" data-card="ts">
     <h2><span class="cap">Tailscale</span>
-      <span class="hg"><button class="gear" onclick="toggleOpts('ts',this)"><svg class="ic"><use href="#i-gear"/></svg></button></span></h2>
+      <span class="hg"><button class="gear" onclick="toggleOpts('ts',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh ts" onclick="refreshCard('ts',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div class="cardopts" id="opts-ts">
       <label><input type="checkbox" checked onchange="itemVis('ts','others',this.checked)"> other online devices</label>
     </div>
@@ -249,7 +253,7 @@ svg.ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;str
   <div class="card" id="c-svc" data-card="svc">
     <h2><span class="cap">Services</span>
       <span class="hosttag sv" id="ht-sv" style="cursor:pointer" onclick="svcHost('sv',this)">redsv</span><span class="hosttag rv" id="ht-rv" style="cursor:pointer" onclick="svcHost('rv',this)">redrevival</span><span class="hosttag pi" id="ht-pi" style="cursor:pointer" onclick="svcHost('pi',this)">redpi</span>
-      <span class="hg"><button class="gear" onclick="toggleOpts('svc',this)"><svg class="ic"><use href="#i-gear"/></svg></button></span></h2>
+      <span class="hg"><button class="gear" onclick="toggleOpts('svc',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh svc" onclick="refreshCard('svc',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div class="svcmenu" id="svc-topics" style="margin-bottom:6px"></div>
     <div class="cardopts" id="opts-svc">
       <label><input type="checkbox" checked onchange="itemVis('svc','restarts',this.checked)"> restart counters</label>
@@ -260,7 +264,7 @@ svg.ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;str
 <div class="col">
   <div class="card" id="c-health" data-card="health">
     <h2><span class="cap">Reachability</span>
-      <span class="hg"><button class="gear" onclick="toggleOpts('health',this)"><svg class="ic"><use href="#i-gear"/></svg></button></span></h2>
+      <span class="hg"><button class="gear" onclick="toggleOpts('health',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh health" onclick="refreshCard('health',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div class="cardopts" id="opts-health">
       <label><input type="checkbox" checked onchange="itemVis('health','sv',this.checked)"> redsv</label>
       <label><input type="checkbox" checked onchange="itemVis('health','rv',this.checked)"> redrevival</label>
@@ -270,7 +274,7 @@ svg.ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;str
   </div>
   <div class="card" id="c-modes" data-card="modes">
     <h2><span class="cap">Alternative Mode</span>
-      <span class="hg"><span class="hosttag sv" id="modes-active" style="max-width:100%;overflow:hidden;text-overflow:ellipsis">…</span></span></h2>
+      <span class="hg"><span class="hosttag sv" id="modes-active" style="max-width:100%;overflow:hidden;text-overflow:ellipsis">…</span><button class="gear refresh-btn" title="refresh modes" onclick="refreshCard('modes',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div id="modes-body"><div class="skel"></div></div>
   </div>
 </div>
@@ -484,6 +488,17 @@ async function load(){
     document.getElementById("stamp").innerHTML = `<span style="color:var(--dgr)">backend unreachable: ${esc(e.message)}</span>`;
   }
 }
+/* per-card refresh: spinner on the card's button, full data refetch + rerender */
+async function refreshCard(card, btn){
+  if (btn){ btn.classList.add("spin"); btn.disabled = true; }
+  try{
+    LAST = await apiGet("/api/state");
+    document.getElementById("stamp").textContent = "updated "+new Date().toLocaleTimeString()+" · role "+(LAST.role||"?");
+    render();
+    toast(card + " refreshed");
+  }catch(e){ toast("refresh failed: "+e.message); }
+  if (btn){ btn.classList.remove("spin"); btn.disabled = false; }
+}
 /* toggles */
 async function toggle(kind, id, btn, isOn){
   const action = isOn ? "off" : "on";
@@ -616,7 +631,7 @@ function render(){
       return Math.floor(s/60)+"m "+(s%60)+"s"; };
     const h5=z.h5_pct||0, wk=z.weekly_pct||0;
     const mcp=z.mcp_used||0, mcpLim=z.mcp_limit||1000;
-    const win = Math.max(h5,wk);
+    const win = h5;
     qh+=`<div class="q" id="q-zai"><div class="l1"><span class="hdot sv"></span><span class="nm">Z.AI</span><span class="plan">GLM Coding ${esc(z.level||"pro")}</span>
       <span class="left" style="color:${win>80?"var(--dgr)":win>60?"var(--warn)":"var(--on)"}">${100-win}<small>% left</small></span></div>
       <div style="margin-top:5px"><div class="gl" style="display:flex;justify-content:space-between;font-size:10px;color:var(--dim)"><span>5H WINDOW</span><span style="font-variant-numeric:tabular-nums">${h5}% used · resets in <b style="color:var(--t)">${inFmt(z.h5_reset)}</b></span></div>
