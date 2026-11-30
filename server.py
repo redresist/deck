@@ -551,8 +551,19 @@ def sv_sys():
                     break
     except Exception:
         pass
+    # GPU temp for redsv (llama GPU)
+    gt, _ = run(["nvidia-smi", "--query-gpu=temperature.gpu",
+                 "--format=csv,noheader,nounits"], timeout=8)
+    try:
+        d["gpu_temp"] = float(gt.strip().splitlines()[0])
+    except Exception:
+        pass
     disks = {}
     for mp in ("/", "/mnt/i", "/mnt/nas4tb"):
+        # skip unmounted paths: df on a bare dir silently reports the parent fs
+        rc, _ = run(["findmnt", "-n", mp], timeout=4)
+        if mp != "/" and not rc.strip():
+            continue
         out, _ = run(["df", "-BG", "--output=size,used,pcent", mp], timeout=5)
         try:
             line = out.strip().splitlines()[1].split()
@@ -598,7 +609,7 @@ def sv_reach():
                     "ms": int((time.time() - t0) * 1000) if ok else None})
     probe("llama :1238", "sv", "http://127.0.0.1:1238/health")
     probe("hindsight :8888", "sv", "http://127.0.0.1:8888/metrics")
-    probe("SillyTavern :8000", "sv", "http://127.0.0.1:8000/")
+    probe("SillyTavern /silly", "rv", "https://redrevival.tailb6b666.ts.net/silly", 5.0)
     probe("translate :1239", "sv", "http://127.0.0.1:1239/health")
     probe("deck self", "sv", "http://127.0.0.1:%d/api/local" % PORT)
     rc, _ = run(["bash", "-lc", "docker ps -q 2>/dev/null | head -1"], timeout=8)
@@ -688,14 +699,21 @@ def typhoon_state():
     return d
 
 def rv_disks():
-    """redrevival drive E: (comfy/models). Only E: per user."""
-    r = ps_json("Get-PSDrive E | Select-Object @{n='u';e={[int]($_.Used/1GB)}}, @{n='f';e={[int]($_.Free/1GB)}}", 20)
-    if isinstance(r, dict) and "u" in r:
-        u, f = int(r["u"]), int(r["f"])
+    """redrevival drives: E: (ai-drive, comfy+models) + G: (expansion). User-ordered."""
+    d = {}
+    r = ps_json("Get-PSDrive E,G | Select-Object Name, @{n='u';e={[int]($_.Used/1GB)}}, @{n='f';e={[int]($_.Free/1GB)}}", 20)
+    if isinstance(r, dict):
+        r = [r]
+    for x in r or []:
+        name = (x.get("Name") or "").upper()
+        u, f = int(x.get("u") or 0), int(x.get("f") or 0)
         tot = u + f
-        return {"E": {"used_gb": u, "total_gb": tot,
-                      "pct": int(u / max(1, tot) * 100), "label": "E: (comfy/models)"}}
-    return {}
+        if tot <= 0:
+            continue
+        lbl = "E: ai-drive" if name == "E" else f"{name}: expansion"
+        d[name] = {"used_gb": u, "total_gb": tot,
+                   "pct": int(u / max(1, tot) * 100), "label": lbl}
+    return d
 
 def rv_reach():
     """Latency probes (redrevival-side)."""
@@ -726,7 +744,7 @@ def collect_sv():
         "llama": sv_llama(),
         "hindsight": sv_hindsight(),
         "sys": sv_sys(),
-        "sillytavern": sv_probe(8000),
+        "sillytavern": {"up": fetch("https://redrevival.tailb6b666.ts.net/silly", 5.0) is not None, "port": 8001},
         "translate": sv_probe(1239, "/health"),
         "comfy": sv_comfy(),
         "quotas": dict(S.quotas),
@@ -734,7 +752,9 @@ def collect_sv():
         "redpi": pi_stats(),
         "typhoon": typhoon_state(),
         "modes": mode_state(),
-        "ts": time.time(),
+        "webapps": webapps_state(),
+        "ts": ts_peers(),
+        "ts_time": time.time(),
     }
 
 # ═══════════════════════ redrevival native collectors ════════════════════
@@ -790,6 +810,14 @@ def rv_state_collect():
         d["ram"] = {"total_gb": round(int(r["TotalVisibleMemorySize"]) / 1048576, 1),
                     "free_gb": round(int(r["FreePhysicalMemory"]) / 1048576, 1)}
     d["disks"] = rv_disks()
+    # temps: GPU via nvidia-smi.exe interop; CPU thermal zone often unavailable on Windows
+    gt, gerr = run(["/mnt/c/Windows/System32/nvidia-smi.exe",
+                    "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"], timeout=15)
+    log("rv gpu temp raw=%r err=%r" % (gt[:40], gerr[:80]))
+    try:
+        d["gpu_temp"] = float(gt.strip().splitlines()[0])
+    except Exception:
+        d["gpu_temp"] = None
     # apps
     apps = []
     for key, (pname, disp) in APPS_RV.items():
@@ -835,9 +863,107 @@ def rv_state_collect():
     vl = fetch_json("http://127.0.0.1:8765/v1/models", 5.0)
     d["vl_api"] = {"on": bool(vl and vl.get("data")), "models": len((vl or {}).get("data", []) or [])}
     d["reach"] = rv_reach()
+    d["webapps"] = webapps_state()
     return d
 
 _tls_ctx = ssl.create_default_context()
+
+# ═══ web apps per host: name → (url, probe_url). Focus = web UI access. ═══
+WEBAPPS_SV = [
+    {"name": "deck", "url": "https://redsv.tailb6b666.ts.net/deck"},
+    {"name": "ai-status (old)", "url": "https://redsv.tailb6b666.ts.net/ai-status/"},
+    {"name": "downloads", "url": "https://redsv.tailb6b666.ts.net/download/"},
+    {"name": "hermes dashboard", "url": "http://redsv.tailb6b666.ts.net:9119/"},
+]
+WEBAPPS_RV = [
+    {"name": "deck", "url": "https://redrevival.tailb6b666.ts.net/deck"},
+    {"name": "ComfyUI", "url": "https://100.77.237.11:8188/"},
+    {"name": "SillyTavern", "url": "https://redrevival.tailb6b666.ts.net/silly"},
+    {"name": "ai-slut", "url": "https://redrevival.tailb6b666.ts.net/ai-slut"},
+    {"name": "redgoon chat", "url": "http://redrevival.tailb6b666.ts.net:8772/",
+     "probe": "http://127.0.0.1:8772/", "via": "wsl"},
+    {"name": "control (old)", "url": "https://redrevival.tailb6b666.ts.net/status"},
+]
+WEBAPPS_PI = [
+    {"name": "patient log", "url": "http://redpi.tailb6b666.ts.net:3013/"},
+    {"name": "hermes dashboard", "url": "http://redpi.tailb6b666.ts.net:9119/",
+     "probe": "http://100.97.146.8:9119/"},
+    {"name": "read chinese", "url": "http://redpi.tailb6b666.ts.net:3014/"},
+    {"name": "vaultwarden", "url": "https://redpi.tailb6b666.ts.net/vault/"},
+]
+WEBAPPS_MINI = [
+    {"name": "hermes dashboard", "url": "https://redmini.tailb6b666.ts.net:9119/"},
+]
+
+# ═══ tailscale peers: fixed 4 members always shown + any other online device ═══
+TS_MEMBERS = {"redsv", "redrevival", "redpi", "redmini"}
+
+def ts_peers():
+    """Tailscale peer list. Core 4 members always (online or not); others only when online."""
+    out, err = run(["tailscale", "status", "--json"], timeout=10)
+    try:
+        d = json.loads(out)
+    except Exception:
+        return {"error": "tailscale status failed"}
+    def norm(hn):
+        hn = (hn or "").strip()
+        low = hn.lower()
+        fixed = {"redsv": "redsv", "redrevival": "redrevival", "redpi": "redpi",
+                 "redmini": "redmini", "desktop-6dotva8": "redmini",
+                 "redsv-windows": "redsv-win(old)"}.get(low, hn)
+        return fixed
+    members, others = [], []
+    seen = set()
+    peers = list((d.get("Peer") or {}).values()) + [d.get("Self") or {}]
+    # prefer Online record per name (stale duplicate "REDsv" peer exists in this tailnet)
+    peers.sort(key=lambda p: 0 if p.get("Online") else 1)
+    for p in peers:
+        # machine name = DNSName (user rule); HostName is OS hostname garbage (e.g. "localhost" on iPhone)
+        dns = (p.get("DNSName") or "").strip().rstrip(".")
+        hn = norm(dns.split(".tailb6b666.ts.net")[0] if dns else p.get("HostName"))
+        ip = (p.get("TailscaleIPs") or [""])[0]
+        if not ip or not hn or hn in seen:
+            continue
+        seen.add(hn)
+        online = bool(p.get("Online"))
+        entry = {"name": hn, "ip": ip, "on": online}
+        last = p.get("LastSeen") or ""
+        if last and not last.startswith("0001"):
+            entry["last"] = last[:16].replace("T", " ")
+        if hn in TS_MEMBERS:
+            members.append(entry)
+        elif online:
+            others.append(entry)
+    members.sort(key=lambda m: ["redsv", "redrevival", "redpi", "redmini"].index(m["name"]))
+    others.sort(key=lambda m: m["name"])
+    return {"members": members, "others": others}
+
+def webapps_state():
+    """Probe each webapp (host-side). rv probes via Windows powershell (WSL hairpin dead-ends).
+    Web-UI availability ≠ workload status: for ComfyUI the UI always opens while API may be
+    busy — busy is still UP (green) as long as the interface answers."""
+    def probe_list(apps):
+        for a in apps:
+            a["on"] = fetch(a.get("probe") or a["url"], 4.0) is not None
+        return apps
+    out = {}
+    if ROLE == "redsv":
+        out["sv"] = probe_list(WEBAPPS_SV)
+        out["pi"] = [{**a, "on": fetch(a.get("probe") or a["url"], 4.0) is not None} for a in WEBAPPS_PI]
+        out["mini"] = probe_list(WEBAPPS_MINI)  # redmini is headless — probe from redsv
+    else:
+        ps = ("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
+        for a in WEBAPPS_RV:
+            if a.get("via") == "wsl":
+                a["on"] = fetch(a["probe"], 4.0) is not None   # WSL-bound: loopback works
+                continue
+            # comfy is TLS with self-signed cert → curl.exe -k (Windows built-in) is the reliable probe
+            r, _ = run(["/mnt/c/Windows/System32/curl.exe", "-sk", "-m", "10", "-o", "/dev/null",
+                        "-w", "%{http_code}", a["url"]], timeout=14)
+            code = (r or "").strip()
+            a["on"] = bool(code and code[0] in "2345")  # any HTTP answer = web UI up; 000/timeout = down
+        out["rv"] = WEBAPPS_RV
+    return out
 
 def _insecure_ctx():
     c = ssl.create_default_context()
@@ -1277,7 +1403,7 @@ def local_state_cached(max_age=20.0):
 def full_state():
     now = time.time()
     local = dict(local_state_cached())
-    local["ts"] = round(now, 1)
+    local["ts_time"] = round(now, 1)
     peer = peer_state()
     with S.lock:
         return {
