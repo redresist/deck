@@ -154,6 +154,17 @@ def _env_key(prefix, suffix="API_KEY"):
         pass
     return None
 
+def _get_json_raw(url, headers, timeout=15):
+    """GET with exact headers (no implicit Authorization)."""
+    try:
+        req = urllib.request.Request(url, headers={**headers, "User-Agent": "curl/8.5.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return {"_error": "%d: %s" % (e.code, e.read().decode(errors="replace")[:200])}
+    except Exception as e:
+        return {"_error": str(e)[:200]}
+
 def _get_json_auth(url, key, timeout=15, hdr_extra=None):
     try:
         headers = {"Authorization": "Bearer " + key, "User-Agent": "curl/8.5.0"}
@@ -364,6 +375,38 @@ def poll_xai(ev):
         except Exception as e:
             qerr("xai", e)
         ev.wait(60)
+
+def poll_elevenlabs(ev):
+    """ElevenLabs credit balance (creator tier). Character credits = quota pool."""
+    while True:
+        try:
+            key = _env_key("ELEVENLABS")
+            if not key:
+                with S.lock:
+                    S.quotas["elevenlabs"] = {"up": False, "status": "no_key"}
+                ev.wait(300); continue
+            # ElevenLabs rejects requests that carry an Authorization header — xi-api-key only
+            d = _get_json_raw("https://api.elevenlabs.io/v1/user/subscription",
+                              {"xi-api-key": key})
+            if d.get("_error"):
+                qerr("elevenlabs", d["_error"])
+                with S.lock:
+                    S.quotas["elevenlabs"] = {"up": False, "status": str(d["_error"])[:60]}
+                ev.wait(300); continue
+            det = d  # subscription fields are top-level (detail{} only on errors)
+            with S.lock:
+                S.quotas["elevenlabs"] = {
+                    "up": True,
+                    "tier": det.get("tier", ""),
+                    "used": det.get("character_count", 0),
+                    "limit": det.get("character_limit", 0),
+                    "next_reset": det.get("next_character_count_reset_unix", None),
+                }
+        except Exception as e:
+            with S.lock:
+                S.quotas["elevenlabs"] = {"up": False, "status": str(e)[:60]}
+            ev.wait(300)
+        ev.wait(300)
 
 def poll_openrouter(ev):
     while True:
@@ -698,6 +741,108 @@ def typhoon_state():
         d["busy"] = mv.get("llamacpp:requests_processing", 0) > 0
     return d
 
+def rv_typhoon_state():
+    """Typhoon on redrevival :8641 (D:\\ai\\llama\\llama-server.exe, full GPU offload).
+    Started on demand from deck — zero VRAM when off. Model: typhoon-translate 4B Q6_K."""
+    d = {"name": "Typhoon RV", "port": 8641, "host": "rv"}
+    d["api_ok"] = fetch_json("http://127.0.0.1:8641/health", 2.0) is not None
+    d["on"] = d["api_ok"]
+    d["proc"] = (ps_cmd("(Get-Process llama-server -ErrorAction SilentlyContinue).Count", 12)[0] or "").strip()
+    d["model"] = "typhoon-translate 1.5 4B Q6_K (local)"
+    # tokens/s + load time from metrics/log when serving
+    m = fetch("http://127.0.0.1:8641/metrics", 1.5)
+    if m:
+        mv = parse_prom(m, "llamacpp:predicted_tokens_seconds", "llamacpp:requests_processing")
+        d["tps"] = round(mv.get("llamacpp:predicted_tokens_seconds", 0.0), 1)
+        d["busy"] = mv.get("llamacpp:requests_processing", 0) > 0
+    return d
+
+_SHIM_WIN = r"E:\SillyTavern\local-translate-shim.cjs"
+_SHIM_WSL = "/mnt/e/SillyTavern/local-translate-shim.cjs"
+
+def _shim_read():
+    """Read shim source. Returns (src, origin) origin: 'local'|'rv-ssh'|None."""
+    if os.name == "nt" or ON_RV:
+        try:
+            with open(_SHIM_WSL) as fh:
+                return fh.read(), "local"
+        except Exception:
+            return None, None
+    out, _ = ssh_rv("cat %s 2>/dev/null" % _SHIM_WSL, 15)
+    return (out, "rv-ssh") if out and "const LLM" in out else (None, None)
+
+def _shim_write(src):
+    if os.name == "nt" or ON_RV:
+        with open(_SHIM_WSL, "w") as fh:
+            fh.write(src)
+        return True
+    with open("/tmp/shim-new.cjs", "w") as fh:
+        fh.write(src)
+    out, err = run(["scp", "-q", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+                    "/tmp/shim-new.cjs", "nothings@%s:%s" % (RV_TS, _SHIM_WSL)], timeout=25)
+    chk, _ = _shim_read()
+    return bool(chk and "deck-managed" in chk)
+
+def _shim_running():
+    """ST translate shim alive? HTTP probe :5060 (any HTTP answer = running)."""
+    if os.name == "nt" or ON_RV:
+        url = "http://127.0.0.1:5060/"
+    else:
+        url = "http://%s:5060/" % RV_TS
+    try:
+        with urllib.request.urlopen(url, timeout=3) as r:
+            return True
+    except urllib.error.HTTPError:
+        return True  # 404 etc = listener alive (shim only implements POST /translate)
+    except Exception:
+        return False
+
+def typhoon_endpoint_state():
+    """Where ST translate shim (:5060 on rv) currently forwards + shim process state."""
+    src, _origin = _shim_read()
+    if not src:
+        return {"sel": "unknown", "shim_ok": False, "shim_running": False}
+    if re.search(r"port:\s*8641", src):
+        sel = "rv"
+    elif re.search(r"port:\s*1240", src):
+        sel = "sv"
+    else:
+        sel = "unknown"
+    return {"sel": sel, "shim_ok": True, "shim_running": _shim_running()}
+
+def _shim_set_endpoint(port):
+    """Rewrite the ST translate shim endpoint line; restart shim if it was running."""
+    line_new = ("const LLM = { host: '%s', port: %d, path: '/v1/chat/completions' }; "
+                "// typhoon endpoint (deck-managed)" % (("127.0.0.1" if port == 8641 else "100.78.228.28"), port))
+    src, _origin = _shim_read()
+    if not src:
+        return {"ok": False, "msg": "shim file unreadable"}
+    src2, n = re.subn(r"const LLM = \{[^}]*\};[^\n]*", line_new + "\n", src, count=1)
+    if n == 0:
+        return {"ok": False, "msg": "LLM line not found"}
+    if not _shim_write(src2):
+        return {"ok": False, "msg": "shim write failed"}
+    st = typhoon_endpoint_state()
+    if st.get("shim_running"):
+        _ps("(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | "
+            "Where-Object {$_.CommandLine -like '*translate-shim*'} | "
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force })", 15)
+        time.sleep(1)
+        _ps("Start-Process wscript.exe -ArgumentList 'E:\\SillyTavern\\launch-translate-shim.vbs' -WindowStyle Hidden", 15)
+        time.sleep(2)
+        st2 = typhoon_endpoint_state()
+        return {"ok": True, "msg": "shim endpoint -> :%d, restarted (%s)" % (port, "running" if st2.get("shim_running") else "check")}
+    return {"ok": True, "msg": "shim endpoint -> :%d (shim not running — start via VBS when needed)" % port}
+
+def asr_edge_state():
+    """OpenThai2.1 ASR Edge :1246 (Thai speech-to-text, CPU ONNX)."""
+    d = {"name": "ASR Edge", "port": 1246, "host": "sv"}
+    h = fetch_json("http://127.0.0.1:1246/health", 2.0)
+    d["on"] = h is not None
+    d["model"] = (h or {}).get("model", "openthai2.1-asr-edge")
+    d["threads"] = (h or {}).get("threads")
+    return d
+
 def rv_disks():
     """redrevival drives: E: (ai-drive, comfy+models) + G: (expansion). User-ordered."""
     d = {}
@@ -751,6 +896,10 @@ def collect_sv():
         "reach": sv_reach(),
         "redpi": pi_stats(),
         "typhoon": typhoon_state(),
+        "asr": asr_edge_state(),
+        "boost": sv_boost_state(),
+        "typhoon_rv": {"sel": None, "shim_ok": False, "shim_running": False, "on": False, "api_ok": False},
+        "endpoint": {"sel": None, "shim_ok": False, "shim_running": False},
         "modes": mode_state(),
         "webapps": webapps_state(),
         "ts": ts_peers(),
@@ -852,6 +1001,9 @@ def rv_state_collect():
     d["comfy"] = rv_comfy_state()
     # llm
     d["llm"] = rv_llm_state()
+    # typhoon on rv (:8641 on-demand) + endpoint selection
+    d["typhoon_rv"] = rv_typhoon_state()
+    d["endpoint"] = typhoon_endpoint_state()
     # redmini
     d["redmini"] = rv_redmini_state()
     # obsidian sync heartbeat
@@ -874,17 +1026,20 @@ WEBAPPS_SV = [
     {"name": "ai-status (old)", "url": "https://redsv.tailb6b666.ts.net/ai-status/"},
     {"name": "downloads", "url": "https://redsv.tailb6b666.ts.net/download/"},
     {"name": "hermes dashboard", "url": "http://redsv.tailb6b666.ts.net:9119/"},
+    {"name": "ai-sound (Thai voice bank)", "url": "http://redrevival.tailb6b666.ts.net:8770/ai-sound/"},
 ]
 WEBAPPS_RV = [
     {"name": "deck", "url": "https://redrevival.tailb6b666.ts.net/deck"},
     {"name": "ComfyUI", "url": "https://100.77.237.11:8188/"},
     {"name": "SillyTavern", "url": "https://redrevival.tailb6b666.ts.net/silly"},
     {"name": "ai-slut", "url": "https://redrevival.tailb6b666.ts.net/ai-slut"},
+    {"name": "ai-sound (Thai voice bank)", "url": "http://redrevival.tailb6b666.ts.net:8770/ai-sound/"},
     {"name": "redgoon chat", "url": "http://redrevival.tailb6b666.ts.net:8772/",
      "probe": "http://127.0.0.1:8772/", "via": "wsl"},
     {"name": "control (old)", "url": "https://redrevival.tailb6b666.ts.net/status"},
 ]
 WEBAPPS_PI = [
+    {"name": "UDL (downloader)", "url": "https://redpi.tailb6b666.ts.net/udl/"},
     {"name": "patient log", "url": "http://redpi.tailb6b666.ts.net:3013/"},
     {"name": "hermes dashboard", "url": "http://redpi.tailb6b666.ts.net:9119/",
      "probe": "http://100.97.146.8:9119/"},
@@ -1327,6 +1482,170 @@ def t_rvfree(ident, action, force):
     except Exception as e:
         return {"ok": False, "msg": "flush failed: %s" % str(e)[:120]}
 
+def t_rvtyphoon(ident, action, force):
+    """Typhoon on redrevival :8641 — start/stop llama-server.exe (model load = VRAM in use).
+    Refuses to start while ComfyUI has jobs; stop always allowed (frees ~3.3GB VRAM)."""
+    if action == "off":
+        _ps("Stop-Process -Name 'llama-server' -Force -ErrorAction SilentlyContinue", 15)
+        return {"ok": True, "msg": "typhoon rv stopped — VRAM freed"}
+    q = rv_comfy_api("/queue")
+    if q and (q.get("queue_running") or q.get("queue_pending")):
+        return {"ok": False, "msg": "ComfyUI has jobs running — wait for idle first"}
+    st = rv_typhoon_state()
+    if st.get("api_ok"):
+        return {"ok": True, "msg": "already running on :8641"}
+    args = [r"D:\ai\llama\llama-server.exe",
+            "-m", r"D:\ai\models\typhoon-translate1.5-4b.i1-Q6_K.gguf",
+            "--port", "8641", "--host", "0.0.0.0", "-ngl", "99", "-c", "8192",
+            "--flash-attn", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+            "--no-warmup", "--metrics"]
+    script = ("Start-Process -FilePath 'D:\\ai\\llama\\llama-server.exe' "
+              "-ArgumentList '-m','D:\\ai\\models\\typhoon-translate1.5-4b.i1-Q6_K.gguf',"
+              "'--port','8641','--host','0.0.0.0','-ngl','99','-c','8192',"
+              "'--flash-attn','on','-ctk','q8_0','-ctv','q8_0','--no-warmup','--metrics' "
+              "-RedirectStandardOutput 'D:\\ai\\llama\\typhoon-8641.log' "
+              "-RedirectStandardError 'D:\\ai\\llama\\typhoon-8641.err.log' -WindowStyle Hidden")
+    _ps(script, 20)
+    # wait briefly for model load (loads in <1s on the 5060 Ti)
+    for _ in range(10):
+        time.sleep(1)
+        if fetch_json("http://127.0.0.1:8641/health", 1.5) is not None:
+            return {"ok": True, "msg": "typhoon rv UP on :8641 (full GPU, ~98 tok/s)"}
+    return {"ok": True, "msg": "start sent — check card state"}
+
+def t_tyendpoint(ident, action, force):
+    """Switch ST translate shim endpoint: ident 'rv' → 127.0.0.1:8641, 'sv' → redsv:1240.
+    Also auto-starts the target backend (rv needs its llama-server up; sv needs pm2 app)."""
+    port = 8641 if ident == "rv" else 1240
+    # auto-start target backend
+    if port == 8641:
+        st = rv_typhoon_state()
+        if not st.get("api_ok"):
+            first = t_rvtyphoon("typhoon-rv", "on", force)
+            if not first.get("ok"):
+                return first
+    else:
+        # probe sv typhoon over the network (loopback :1240 only exists ON redsv)
+        sv_ok = fetch_json("http://%s:1240/health" % SV_TS, 4.0) is not None
+        if not sv_ok:
+            if ROLE == "redsv":
+                t_svpm2("typhoon-translate", "on", force)
+            else:
+                ssh_cmd = ["ssh", "-o", "StrictHostKeyChecking=no", "-o", "BatchMode=yes",
+                           "-i", os.path.expanduser("~/dashboard_redsv_key"), "nothings@" + SV_TS]
+                run(ssh_cmd + ["export PATH=/home/nothings/.local/bin:$PATH; pm2 start typhoon-translate"], timeout=45)
+            for _ in range(8):
+                time.sleep(1)
+                if fetch_json("http://%s:1240/health" % SV_TS, 3.0) is not None:
+                    break
+    r = _shim_set_endpoint(port)
+    if not r.get("ok"):
+        return {"ok": False, "msg": "shim rewrite failed: %s" % r.get("msg")}
+    extra = ""
+    if port == 1240 and rv_typhoon_state().get("api_ok"):
+        stop_res = t_rvtyphoon("typhoon-rv", "off", force)
+        if stop_res.get("ok"):
+            extra = " · rv typhoon stopped (VRAM freed)"
+    backend = "rv :8641" if port == 8641 else "sv :1240"
+    return {"ok": True, "msg": "%s | running on: %s%s" % (r.get("msg") or "endpoint updated", backend, extra)}
+
+def _llama_busy(port):
+    """True if llama.cpp on :port has requests processing right now."""
+    m = fetch("http://127.0.0.1:%d/metrics" % port, 2.0)
+    if not m:
+        return False
+    mv = parse_prom(m, "llamacpp:requests_processing")
+    return mv.get("llamacpp:requests_processing", 0) > 0
+
+def _pm2_app_status(name):
+    out, _ = run(["bash", "-lc",
+                  "export PATH=$HOME/.local/bin:$PATH; pm2 jlist 2>/dev/null | python3 -c "
+                  "\"import json,sys; d=json.load(sys.stdin); "
+                  "print(next((p['pm2_env']['status'] for p in d if p['name']=='%s'),'stopped'))\"" % name], timeout=20)
+    st = (out or "").strip().splitlines()
+    return st[-1] if st else "unknown"
+
+def _pm2_raw(cmd, timeout=45):
+    out, err = run(["bash", "-lc", "export PATH=$HOME/.local/bin:$PATH; pm2 %s" % cmd], timeout=timeout)
+    lines = ((out or "") + (err or "")).strip().splitlines()
+    return lines[-1][:140] if lines else "?"
+
+_BOOST_LAST_BUSY = {"ts": 0.0}
+
+def sv_boost_state():
+    """Typhoon boost mode state on redsv (Qwythos swapped out, typhoon full-GPU :1240)."""
+    d = {"on": False, "idle_s": None, "qwythos": _pm2_app_status("llama-chat")}
+    if _pm2_app_status("typhoon-boost") == "online":
+        d["on"] = fetch_json("http://127.0.0.1:1240/health", 2.0) is not None
+        d["busy"] = _llama_busy(1240)
+        d["idle_s"] = round(time.time() - _BOOST_LAST_BUSY.get("ts", 0))
+    return d
+
+def t_svboost(ident, action, force):
+    """redsv boost mode: swap Qwythos out, run Typhoon full-GPU on :1240 until
+    stopped (or 5-min idle watchdog), then restore Qwythos + CPU typhoon.
+    Port stays :1240 so the ST shim never changes."""
+    if action == "on":
+        # never kill a busy chat
+        if _llama_busy(1238):
+            return {"ok": False, "msg": "Qwythos is serving requests — try again when idle"}
+        if _pm2_app_status("typhoon-boost") == "online":
+            return {"ok": True, "msg": "boost already running on :1240"}
+        msgs = []
+        # shim must point at sv :1240 (boost keeps the port)
+        ep = typhoon_endpoint_state()
+        if ep.get("sel") != "sv":
+            r = _shim_set_endpoint(1240)
+            msgs.append("shim->sv" if r.get("ok") else "shim FAILED")
+        # stop CPU typhoon (port clash) and Qwythos (VRAM)
+        if _pm2_app_status("typhoon-translate") == "online":
+            msgs.append("cpu typhoon stopped: " + _pm2_raw("stop typhoon-translate"))
+        if _pm2_app_status("llama-chat") == "online":
+            msgs.append("qwythos stopped: " + _pm2_raw("stop llama-chat"))
+        # full-GPU typhoon on :1240
+        args = ("-m /mnt/i/ai-stack/models/typhoon-translate-1.5/typhoon-translate1.5-4b.i1-Q6_K.gguf "
+                "--port 1240 --host 0.0.0.0 -ngl 99 -c 8192 -np 2 --no-warmup --metrics "
+                "-ctk q8_0 -ctv q8_0")
+        msgs.append("boost: " + _pm2_raw("start /home/nothings/llama.cpp/build/bin/llama-server --name typhoon-boost -- %s" % args))
+        for _ in range(20):
+            time.sleep(1)
+            if fetch_json("http://127.0.0.1:1240/health", 1.5) is not None:
+                _BOOST_LAST_BUSY["ts"] = time.time()
+                msgs.append("BOOST UP on :1240 (full GPU)")
+                return {"ok": True, "msg": " | ".join(msgs)}
+        return {"ok": False, "msg": " | ".join(msgs) + " | boost did not come up"}
+    # off → restore everything
+    msgs = []
+    if _pm2_app_status("typhoon-boost") == "online":
+        msgs.append("boost removed: " + _pm2_raw("delete typhoon-boost"))
+    if _pm2_app_status("typhoon-translate") != "online":
+        msgs.append("cpu typhoon: " + _pm2_raw("start typhoon-translate"))
+    if _pm2_app_status("llama-chat") != "online":
+        msgs.append("qwythos: " + _pm2_raw("start llama-chat"))
+    for _ in range(15):
+        time.sleep(1)
+        if fetch_json("http://127.0.0.1:1238/health", 2.0) is not None:
+            msgs.append("qwythos UP on :1238")
+            return {"ok": True, "msg": " | ".join(msgs)}
+    return {"ok": True, "msg": " | ".join(msgs) + " | qwythos still loading"}
+
+def _boost_watchdog():
+    """Auto-restore Qwythos after 5 min of boost idleness."""
+    while True:
+        time.sleep(30)
+        try:
+            if _pm2_app_status("typhoon-boost") != "online":
+                continue
+            if _llama_busy(1240):
+                _BOOST_LAST_BUSY["ts"] = time.time()
+                continue
+            idle = time.time() - _BOOST_LAST_BUSY.get("ts", 0)
+            if idle > 300:
+                log("boost idle %.0fs — auto-restoring Qwythos" % idle)
+                t_svboost("boost", "off", False)
+        except Exception as e:
+            log("boost watchdog error: %s" % str(e)[:120])
+
 def t_rvredmini(ident, action, force):
     try:
         d = _redmini_req("https://redmini.tailb6b666.ts.net/redmini-exit/api/toggle", {"action": action})
@@ -1362,14 +1681,17 @@ def t_svresurrect(ident, action, force):
 
 # kind → (host, fn)
 NATIVE_SV = {"svpm2": t_svpm2, "svdocker": t_svdocker, "svcomfy": t_svcomfy,
-             "swap-rocinante": t_rocinante, "svresurrect": t_svresurrect}
+             "swap-rocinante": t_rocinante, "svresurrect": t_svresurrect,
+             "svboost": t_svboost}
 NATIVE_RV = {"rvapp": t_rvapp, "rvsvc": t_rvsvc, "rvpm2": t_rvpm2,
              "rvcomfy": t_rvcomfy, "rvllm": t_rvllm, "rvfree": t_rvfree,
+             "rvtyphoon": t_rvtyphoon, "tyendpoint": t_tyendpoint,
              "rvredmini": t_rvredmini, "rvresurrect": t_rvresurrect}
 
 def do_toggle(payload):
     kind = payload.get("kind", "")
     action = payload.get("action", "on")
+    log("toggle request: kind=%s id=%s action=%s (role=%s)" % (kind, payload.get("id", ""), action, ROLE))
     if action not in ("on", "off"):
         return 400, {"error": "bad action"}
     ident = payload.get("id", "")
@@ -1380,7 +1702,7 @@ def do_toggle(payload):
         res = NATIVE_RV[kind](ident, action, force)
     elif kind in NATIVE_SV or kind in NATIVE_RV:
         # cross-host: peer deck first, SSH loopback fallback
-        res, code = _peer_post("/api/toggle", payload, timeout=40)
+        res, code = _peer_post("/api/toggle", payload, timeout=75)
         if code == 0 or (res.get("error") and "unreachable" in str(res.get("error"))):
             res = _peer_loopback_fallback(payload)
     else:
@@ -1525,8 +1847,9 @@ def main():
                     log("sv loop: %s" % e)
                 ev.wait(20.0)
         threading.Thread(target=sv_loop, daemon=True).start()
+        threading.Thread(target=_boost_watchdog, daemon=True).start()
         threading.Thread(target=comfy_tail_worker, daemon=True).start()
-        for fn in (poll_zai, poll_tavily, poll_openai, poll_openrouter):
+        for fn in (poll_zai, poll_tavily, poll_openai, poll_openrouter, poll_elevenlabs):
             threading.Thread(target=fn, daemon=True, args=(ev,)).start()
         # poll_xai disabled 2026-11-29 (user: xAI API product removed — no quotas to poll).
         # Retired & kept for re-enable: poll_xai, ollama, kilo, opengo (see ai-status history).
