@@ -1025,6 +1025,7 @@ WEBAPPS_SV = [
     {"name": "deck", "url": "https://redsv.tailb6b666.ts.net/deck"},
     {"name": "ai-status (old)", "url": "https://redsv.tailb6b666.ts.net/ai-status/"},
     {"name": "downloads", "url": "https://redsv.tailb6b666.ts.net/download/"},
+    {"name": "UDL (downloader)", "url": "https://redsv.tailb6b666.ts.net/udl/"},
     {"name": "hermes dashboard", "url": "http://redsv.tailb6b666.ts.net:9119/"},
     {"name": "ai-sound (Thai voice bank)", "url": "http://redrevival.tailb6b666.ts.net:8770/ai-sound/"},
 ]
@@ -1039,7 +1040,6 @@ WEBAPPS_RV = [
     {"name": "control (old)", "url": "https://redrevival.tailb6b666.ts.net/status"},
 ]
 WEBAPPS_PI = [
-    {"name": "UDL (downloader)", "url": "https://redpi.tailb6b666.ts.net/udl/"},
     {"name": "patient log", "url": "http://redpi.tailb6b666.ts.net:3013/"},
     {"name": "hermes dashboard", "url": "http://redpi.tailb6b666.ts.net:9119/",
      "probe": "http://100.97.146.8:9119/"},

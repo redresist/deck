@@ -848,10 +848,10 @@ function render(){
     ?`<span class="hosttag sv" style="color:var(--on)">UP</span>`
     :`<span class="hosttag" style="color:var(--dgr)">OFF</span>`;
   let ab="";
-  ab+=kvRow("state", asrOn?`<span style="color:var(--on)">UP</span> · cpu only`:`<span style="color:var(--dgr)">down</span>`);
+  ab+=kvRow("state", asrOn?`<span style="color:var(--on)">UP</span>`:`<span style="color:var(--dgr)">DOWN</span>`);
   ab+=kvRow("model", "OpenThai2.1 ASR Edge");
-  ab+=kvRow("web ui", `<a href="http://redsv.tailb6b666.ts.net:1246/" target="_blank">:1246 — 2 tabs: transcribe (th) · translate page (en→th)</a>`);
-  ab+=kvRow("api", `POST /asr/transcribe · body = audio bytes`);
+  ab+=kvRow("webui", `<a href="http://redsv.tailb6b666.ts.net:1246/" target="_blank">:1246</a>`);
+  ab+=kvRow("api", `http://redsv.tailb6b666.ts.net:1246/transcribe`);
   ab+=`<div class="kv"><span class="k">control</span><span class="v"><button class="mini" onclick="toggle('svpm2','asr-edge',this,${asrOn?1:0})">${asrOn?"STOP":"START"}</button></span></div>`;
   document.getElementById("asr-body").innerHTML=ab;
 
