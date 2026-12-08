@@ -850,8 +850,8 @@ function render(){
   let ab="";
   ab+=kvRow("state", asrOn?`<span style="color:var(--on)">UP</span>`:`<span style="color:var(--dgr)">DOWN</span>`);
   ab+=kvRow("model", "OpenThai2.1 ASR Edge");
-  ab+=kvRow("webui", `<a href="http://redsv.tailb6b666.ts.net:1246/" target="_blank">:1246</a>`);
-  ab+=kvRow("api", `http://redsv.tailb6b666.ts.net:1246/transcribe`);
+  ab+=kvRow("webui", `<a href="https://redsv.tailb6b666.ts.net/trans/" target="_blank">/trans</a>`);
+  ab+=kvRow("api", `https://redsv.tailb6b666.ts.net/trans/transcribe`);
   ab+=`<div class="kv"><span class="k">control</span><span class="v"><button class="mini" onclick="toggle('svpm2','asr-edge',this,${asrOn?1:0})">${asrOn?"STOP":"START"}</button></span></div>`;
   document.getElementById("asr-body").innerHTML=ab;
 
