@@ -254,6 +254,66 @@ def poll_zai(ev):
             qerr("zai", e)
         ev.wait(60)
 
+MINIMAX_QUOTA_URL = "https://api.minimax.io/v1/api/openplatform/coding_plan/remains"
+
+def poll_minimax(ev):
+    """MiniMax Token Plan (M Plan, e.g. Explore): 5h rolling + weekly windows.
+    Percentages are authoritative: current_*_remaining_percent = LEFT %.
+    Usage counts are ambiguous (docs: can be remaining) — use percents only."""
+    while True:
+        try:
+            key = _env_key("MINIMAX")
+            if not key:
+                with S.lock:
+                    S.quotas["minimax"] = {"up": False, "status": "no_key"}
+                ev.wait(60); continue
+            resp = _get_json_auth(MINIMAX_QUOTA_URL, key, timeout=12)
+            if resp.get("_error"):
+                qerr("minimax", resp["_error"])
+            else:
+                br = resp.get("base_resp") or {}
+                code = br.get("status_code", 0)
+                if code != 0:
+                    with S.lock:
+                        S.quotas["minimax"] = {"up": False, "status": "api_%s" % code,
+                                               "detail": str(br.get("status_msg", ""))[:120]}
+                else:
+                    entries = resp.get("model_remains") or []
+                    # text/general pool drives the UI; video entries carry per-model counts
+                    pick = None
+                    for m in entries:
+                        nm = str(m.get("model_name", "")).lower()
+                        if nm not in ("video", "image-01"):
+                            pick = m; break
+                    if pick is None and entries:
+                        pick = entries[0]
+                    if pick is None:
+                        with S.lock:
+                            S.quotas["minimax"] = {"up": False, "status": "empty"}
+                    else:
+                        now = time.time()
+                        rem_ms = pick.get("remains_time") or 0
+                        wk_ms = pick.get("weekly_remains_time") or 0
+                        h5_reset = (pick.get("end_time") or 0) / 1000.0
+                        if not h5_reset and rem_ms:
+                            h5_reset = now + rem_ms / 1000.0
+                        wk_reset = (pick.get("weekly_end_time") or 0) / 1000.0
+                        if not wk_reset and wk_ms:
+                            wk_reset = now + wk_ms / 1000.0
+                        with S.lock:
+                            S.quotas["minimax"] = {
+                                "up": True, "plan": CFG.get("minimax_plan", "Explore"),
+                                "h5_left": pick.get("current_interval_remaining_percent"),
+                                "h5_reset": h5_reset,
+                                "weekly_left": pick.get("current_weekly_remaining_percent"),
+                                "weekly_reset": wk_reset,
+                                "h5_unlimited": pick.get("current_interval_status") == 3,
+                                "weekly_unlimited": pick.get("current_weekly_status") == 3,
+                                "ts": time.time()}
+        except Exception as e:
+            qerr("minimax", e)
+        ev.wait(60)
+
 def poll_tavily(ev):
     backoff = [0.0]
     while True:
@@ -502,16 +562,32 @@ def sv_llama():
     d["active"] = bool(busy)
     m = fetch(H + "/metrics", 1.5)
     if m:
-        mv = parse_prom(m, "llamacpp:predicted_tokens_seconds", "llamacpp:requests_processing")
-        d["tps"] = round(mv.get("llamacpp:predicted_tokens_seconds", 0.0), 1)
+        # instant tok/s from counter delta between polls (gauge is unreliable); lifetime avg as fallback
+        import re as _re
+        tp = _re.search(r'llamacpp:tokens_predicted_total (\d+)', m)
+        ts = _re.search(r'llamacpp:tokens_predicted_seconds_total ([\d.]+)', m)
+        lt = _re.search(r'llamacpp:predicted_tokens_seconds ([\d.]+)', m)
+        now = time.time()
+        prev = getattr(sv_llama, "_prev", None)
+        if tp and ts:
+            t_now, s_now = int(tp.group(1)), float(ts.group(1))
+            if prev and now - prev[0] >= 1 and t_now > prev[1]:
+                d["tps"] = round((t_now - prev[1]) / max(0.1, s_now - prev[2]), 1)
+            elif t_now > 0 and s_now > 0:
+                d["tps"] = round(t_now / s_now, 1)  # lifetime avg
+            sv_llama._prev = (now, t_now, s_now)
+        elif lt:
+            d["tps"] = round(float(lt.group(1)), 1)
     try:
         out = run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
                    "--format=csv,noheader,nounits"], timeout=5)[0]
+        if "Failed to initialize" in (out or "") or "NVML" in (out or ""):
+            raise RuntimeError("nvml driver mismatch")
         used, total = out.strip().splitlines()[0].split(",")
         d["vram_used_gb"] = round(float(used) / 1024, 1)
         d["vram_total_gb"] = round(float(total) / 1024, 1)
-    except Exception:
-        pass
+    except Exception as e:
+        d["vram_error"] = str(e)[:60] or "nvml"
     return d
 
 _HMAP = {
@@ -1849,7 +1925,7 @@ def main():
         threading.Thread(target=sv_loop, daemon=True).start()
         threading.Thread(target=_boost_watchdog, daemon=True).start()
         threading.Thread(target=comfy_tail_worker, daemon=True).start()
-        for fn in (poll_zai, poll_tavily, poll_openai, poll_openrouter, poll_elevenlabs):
+        for fn in (poll_zai, poll_minimax, poll_tavily, poll_openai, poll_openrouter, poll_elevenlabs):
             threading.Thread(target=fn, daemon=True, args=(ev,)).start()
         # poll_xai disabled 2026-11-29 (user: xAI API product removed — no quotas to poll).
         # Retired & kept for re-enable: poll_xai, ollama, kilo, opengo (see ai-status history).

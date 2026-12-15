@@ -185,6 +185,7 @@ svg.ic{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;str
     <h2><span class="cap">AI Quotas</span><span class="hosttag sv"><span class="hdot sv"></span>RedSV</span>
       <span class="hg"><button class="gear" onclick="toggleOpts('quotas',this)"><svg class="ic"><use href="#i-gear"/></svg></button><button class="gear refresh-btn" title="refresh quotas" onclick="refreshCard('quotas',this)"><svg class="ic"><use href="#i-refresh"/></svg></button></span></h2>
     <div class="cardopts" id="opts-quotas">
+      <label><input type="checkbox" checked onchange="itemVis('quotas','minimax',this.checked)"> MiniMax</label>
       <label><input type="checkbox" checked onchange="itemVis('quotas','zai',this.checked)"> Z.AI</label>
       <label><input type="checkbox" checked onchange="itemVis('quotas','openrouter',this.checked)"> OpenRouter</label>
       <label><input type="checkbox" checked onchange="itemVis('quotas','tavily',this.checked)"> Tavily</label>
@@ -706,6 +707,20 @@ function render(){
   /* quotas — always from redsv (quota pollers run only there) */
   const q=((hosts.redsv)||{}).quotas||{};
   let qh="";
+  if (q.minimax && q.minimax.up){
+    const mm=q.minimax;
+    const l5=mm.h5_left!=null?mm.h5_left:0, lw=mm.weekly_left!=null?mm.weekly_left:0;
+    const u5=100-l5, uw=100-lw;
+    qh+=`<div class="q" id="q-minimax"><div class="l1"><span class="hdot sv"></span><span class="nm">MiniMax</span><span class="plan">M Plan ${esc(mm.plan||"Explore")}</span>
+      <span class="left" style="color:${u5>80?"var(--dgr)":u5>60?"var(--warn)":"var(--on)"}">${mm.h5_unlimited?"∞":l5}<small>% left</small></span></div>
+      <div style="margin-top:5px"><div class="gl" style="display:flex;justify-content:space-between;font-size:10px;color:var(--dim)"><span>5H WINDOW</span><span style="font-variant-numeric:tabular-nums">${mm.h5_unlimited?"unlimited":`${u5}% used · resets in <b style="color:var(--t)">${inFmtZ(mm.h5_reset)}</b>`}</span></div>
+      <div class="bar"><i style="width:${mm.h5_unlimited?100:l5}%;background:${barColor(l5)}"></i></div></div>
+      <div style="margin-top:4px"><div class="gl" style="display:flex;justify-content:space-between;font-size:10px;color:var(--dim)"><span>WEEKLY</span><span style="font-variant-numeric:tabular-nums">${mm.weekly_unlimited?"unlimited":`${uw}% used · resets in <b style="color:var(--t)">${inFmtZ(mm.weekly_reset)}</b>`}</span></div>
+      <div class="bar"><i style="width:${mm.weekly_unlimited?100:lw}%;background:${barColor(lw)}"></i></div></div>
+      <div class="l2"><span>bars show remaining — shared pool (text/image/audio)</span></div></div>`;
+  } else if (q.minimax) {
+    qh+=`<div class="q" id="q-minimax"><div class="l1"><span class="hdot sv"></span><span class="nm">MiniMax</span><span class="left" style="color:var(--dgr)">down</span></div></div>`;
+  }
   if (q.zai && q.zai.up){
     const z=q.zai;
     const inFmt = ts => { if(!ts) return "—"; let s=Math.max(0,Math.round(ts-Date.now()/1000));
@@ -799,6 +814,8 @@ function render(){
   lb+=`<div data-i="perf">${kvRow("tok/s (last)", l.tps!=null?l.tps.toFixed(1):"—")}</div>`;
   if (l.vram_total_gb) lb+=`<div data-i="vram">${kvRow("VRAM", l.vram_used_gb+" / "+l.vram_total_gb+" GB")}</div>
     <div class="g" data-i="vram" style="padding-bottom:4px"><div class="bar"><i style="width:${Math.round(l.vram_used_gb/l.vram_total_gb*100)}%;background:${barColor(Math.round(l.vram_used_gb/l.vram_total_gb*100))}"></i></div></div>`;
+  else if (l.vram_error) lb+=`<div data-i="vram">${kvRow("VRAM", `<span style="color:var(--warn)" title="${esc(l.vram_error)}">nvidia-smi broken — reboot to fix</span>`)}</div>`;
+  else lb+=`<div data-i="vram">${kvRow("VRAM", "—")}</div>`;
   document.getElementById("llm-body").innerHTML=lb;
 
   /* hindsight */
@@ -1008,6 +1025,7 @@ function render(){
   const osy=(rv.obsidian_sync||{});
   if (osy.state && osy.state!=="SYNCED") nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${osy.state==="STUCK"?"err":"warn"}"></span><b>obs sync ${esc(osy.state)}</b>${osy.age_s!=null?" · "+osy.age_s+"s":""}</span>`;
   if (q.zai && q.zai.up && (q.zai.h5_pct||0)>=50) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${q.zai.h5_pct>=80?"warn":"on"}"></span><b>Z.AI 5h</b> ${q.zai.h5_pct}% used · resets ${q.zai.h5_reset?inFmtZ(q.zai.h5_reset):""}</span>`;
+  if (q.minimax && q.minimax.up && (100-(q.minimax.h5_left||0))>=50) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${100-(q.minimax.h5_left||0)>=80?"warn":"on"}"></span><b>MiniMax 5h</b> ${100-(q.minimax.h5_left||0)}% used · resets ${inFmtZ(q.minimax.h5_reset)}</span>`;
   const redmini=(rv.redmini||{});
   if (redmini.status && redmini.status.startsWith("unreachable")) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot err"></span><b>redmini exit</b> down</span>`;
   document.getElementById("notebar").innerHTML=nb||`<span style="color:var(--dim2)">all nominal — nothing needs attention</span>`;
