@@ -1026,6 +1026,7 @@ function render(){
   if (osy.state && osy.state!=="SYNCED") nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${osy.state==="STUCK"?"err":"warn"}"></span><b>obs sync ${esc(osy.state)}</b>${osy.age_s!=null?" · "+osy.age_s+"s":""}</span>`;
   if (q.zai && q.zai.up && (q.zai.h5_pct||0)>=50) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${q.zai.h5_pct>=80?"warn":"on"}"></span><b>Z.AI 5h</b> ${q.zai.h5_pct}% used · resets ${q.zai.h5_reset?inFmtZ(q.zai.h5_reset):""}</span>`;
   if (q.minimax && q.minimax.up && (100-(q.minimax.h5_left||0))>=50) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${100-(q.minimax.h5_left||0)>=80?"warn":"on"}"></span><b>MiniMax 5h</b> ${100-(q.minimax.h5_left||0)}% used · resets ${inFmtZ(q.minimax.h5_reset)}</span>`;
+  if (q.minimax && q.minimax.up && q.minimax.weekly_left!=null && (100-q.minimax.weekly_left)>=70) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${(100-q.minimax.weekly_left)>=90?"err":"warn"}"></span><b>MiniMax weekly</b> ${100-q.minimax.weekly_left}% used · resets ${inFmtZ(q.minimax.weekly_reset)}</span>`;
   const redmini=(rv.redmini||{});
   if (redmini.status && redmini.status.startsWith("unreachable")) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot err"></span><b>redmini exit</b> down</span>`;
   document.getElementById("notebar").innerHTML=nb||`<span style="color:var(--dim2)">all nominal — nothing needs attention</span>`;
