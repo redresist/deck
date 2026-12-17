@@ -381,6 +381,9 @@ function inFmtZ(ts){ if(!ts) return "—"; let s=Math.max(0,Math.round(ts-Date.n
   if(s>=86400) return Math.floor(s/86400)+"d "+Math.floor(s%86400/3600)+"h";
   if(s>=3600) return Math.floor(s/3600)+"h "+Math.floor(s%3600/60)+"m";
   return Math.floor(s/60)+"m"; }
+function atFmt(ts){ if(!ts) return "—"; const d=new Date(ts*1000), M=["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
+  const p=n=>String(n).padStart(2,"0");
+  return M[d.getMonth()]+" "+d.getDate()+" "+p(d.getHours())+":"+p(d.getMinutes()); }
 function fmtDur(s){ if(!s) return "—"; if(s<3600) return Math.round(s/60)+"m"; if(s<86400) return (s/3600).toFixed(1)+"h"; return (s/86400).toFixed(1)+"d"; }
 function barColor(pct){ return pct>=95 ? "var(--ac)" : pct>=75 ? "var(--warn)" : "var(--on)"; }
 function dotCls(on, warn){ return on ? (warn ? "warn" : "on") : "err"; }
@@ -709,15 +712,13 @@ function render(){
   let qh="";
   if (q.minimax && q.minimax.up){
     const mm=q.minimax;
-    const l5=mm.h5_left!=null?mm.h5_left:0, lw=mm.weekly_left!=null?mm.weekly_left:0;
-    const u5=100-l5, uw=100-lw;
+    const lw=mm.weekly_left!=null?mm.weekly_left:0;
+    const uw=100-lw;
     qh+=`<div class="q" id="q-minimax"><div class="l1"><span class="hdot sv"></span><span class="nm">MiniMax</span><span class="plan">M Plan ${esc(mm.plan||"Explore")}</span>
-      <span class="left" style="color:${u5>80?"var(--dgr)":u5>60?"var(--warn)":"var(--on)"}">${mm.h5_unlimited?"∞":l5}<small>% left</small></span></div>
-      <div style="margin-top:5px"><div class="gl" style="display:flex;justify-content:space-between;font-size:10px;color:var(--dim)"><span>5H WINDOW</span><span style="font-variant-numeric:tabular-nums">${mm.h5_unlimited?"unlimited":`${u5}% used · resets in <b style="color:var(--t)">${inFmtZ(mm.h5_reset)}</b>`}</span></div>
-      <div class="bar"><i style="width:${mm.h5_unlimited?100:l5}%;background:${barColor(l5)}"></i></div></div>
-      <div style="margin-top:4px"><div class="gl" style="display:flex;justify-content:space-between;font-size:10px;color:var(--dim)"><span>WEEKLY</span><span style="font-variant-numeric:tabular-nums">${mm.weekly_unlimited?"unlimited":`${uw}% used · resets in <b style="color:var(--t)">${inFmtZ(mm.weekly_reset)}</b>`}</span></div>
+      <span class="left" style="color:${uw>80?"var(--dgr)":uw>60?"var(--warn)":"var(--on)"}">${mm.weekly_unlimited?"∞":lw}<small>% left</small></span></div>
+      <div style="margin-top:5px"><div class="gl" style="display:flex;justify-content:space-between;font-size:10px;color:var(--dim)"><span>WEEKLY</span><span style="font-variant-numeric:tabular-nums">${mm.weekly_unlimited?"unlimited":`${uw}% used · resets <b style="color:var(--t)">${atFmt(mm.weekly_reset)}</b> (${inFmtZ(mm.weekly_reset)})`}</span></div>
       <div class="bar"><i style="width:${mm.weekly_unlimited?100:lw}%;background:${barColor(lw)}"></i></div></div>
-      <div class="l2"><span>bars show remaining — shared pool (text/image/audio)</span></div></div>`;
+      <div class="l2"><span>bars show remaining — weekly pool (DeepSeek-Flash / M4 count weekly only)</span></div></div>`;
   } else if (q.minimax) {
     qh+=`<div class="q" id="q-minimax"><div class="l1"><span class="hdot sv"></span><span class="nm">MiniMax</span><span class="left" style="color:var(--dgr)">down</span></div></div>`;
   }
@@ -1025,8 +1026,7 @@ function render(){
   const osy=(rv.obsidian_sync||{});
   if (osy.state && osy.state!=="SYNCED") nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${osy.state==="STUCK"?"err":"warn"}"></span><b>obs sync ${esc(osy.state)}</b>${osy.age_s!=null?" · "+osy.age_s+"s":""}</span>`;
   if (q.zai && q.zai.up && (q.zai.h5_pct||0)>=50) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${q.zai.h5_pct>=80?"warn":"on"}"></span><b>Z.AI 5h</b> ${q.zai.h5_pct}% used · resets ${q.zai.h5_reset?inFmtZ(q.zai.h5_reset):""}</span>`;
-  if (q.minimax && q.minimax.up && (100-(q.minimax.h5_left||0))>=50) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${100-(q.minimax.h5_left||0)>=80?"warn":"on"}"></span><b>MiniMax 5h</b> ${100-(q.minimax.h5_left||0)}% used · resets ${inFmtZ(q.minimax.h5_reset)}</span>`;
-  if (q.minimax && q.minimax.up && q.minimax.weekly_left!=null && (100-q.minimax.weekly_left)>=70) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${(100-q.minimax.weekly_left)>=90?"err":"warn"}"></span><b>MiniMax weekly</b> ${100-q.minimax.weekly_left}% used · resets ${inFmtZ(q.minimax.weekly_reset)}</span>`;
+  if (q.minimax && q.minimax.up && q.minimax.weekly_left!=null && (100-q.minimax.weekly_left)>=70) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot ${(100-q.minimax.weekly_left)>=90?"err":"warn"}"></span><b>MiniMax weekly</b> ${100-q.minimax.weekly_left}% used · resets ${atFmt(q.minimax.weekly_reset)} (${inFmtZ(q.minimax.weekly_reset)})</span>`;
   const redmini=(rv.redmini||{});
   if (redmini.status && redmini.status.startsWith("unreachable")) nb+=`<span style="display:flex;gap:6px;align-items:center"><span class="dot err"></span><b>redmini exit</b> down</span>`;
   document.getElementById("notebar").innerHTML=nb||`<span style="color:var(--dim2)">all nominal — nothing needs attention</span>`;
